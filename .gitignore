@@ -1,0 +1,11 @@
+/target
+/logs
+logs/
+LimpiaWindows.exe
+*.lnk
+*.pdb
+*.zip
+*.rar
+*.reg
+*.tmp
+SHA256SUMS.txt

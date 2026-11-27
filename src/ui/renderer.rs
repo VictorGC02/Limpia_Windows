@@ -1,0 +1,2431 @@
+use std::cell::RefCell;
+
+use windows::core::{w, Result, HRESULT};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_SIZE_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+use crate::core::{LogLevel, Profile};
+use crate::i18n::{
+    category_label, fmt_confirm_risk_body, fmt_tasks_toggle, fmt_version_label, profile_areas,
+    profile_desc, profile_label, profile_tooltip_lines, state_label, tr, Language,
+    LanguagePreference, Strings,
+};
+use crate::metrics::{SystemHealthState, ThemeMode};
+use crate::ui::layout::{ease_out_cubic, Layout, RectF};
+use crate::ui::state::{
+    should_show_safe_close_notice, AppState, HitId, RunVisualState, ScrollKind,
+};
+use crate::ui::theme::{rgba, Palette};
+use crate::APP_VERSION;
+
+#[inline]
+fn matrix_identity() -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: 0.0,
+        M32: 0.0,
+    }
+}
+
+#[inline]
+fn matrix_rotation_around(angle_rad: f32, cx: f32, cy: f32) -> Matrix3x2 {
+    let (s, c) = angle_rad.sin_cos();
+    Matrix3x2 {
+        M11: c,
+        M12: s,
+        M21: -s,
+        M22: c,
+        M31: cx - c * cx + s * cy,
+        M32: cy - s * cx - c * cy,
+    }
+}
+
+#[inline]
+fn matrix_translation(dx: f32, dy: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: dx,
+        M32: dy,
+    }
+}
+
+#[inline]
+fn matrix_scale_translate_around(scale: f32, cx: f32, cy: f32, dx: f32, dy: f32) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: scale,
+        M12: 0.0,
+        M21: 0.0,
+        M22: scale,
+        M31: cx * (1.0 - scale) + dx,
+        M32: cy * (1.0 - scale) + dy,
+    }
+}
+
+#[inline]
+fn lerp_color(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let k = t.clamp(0.0, 1.0);
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a + (b.a - a.a) * k,
+    }
+}
+
+#[inline]
+fn scale_alpha(mut c: D2D1_COLOR_F, factor: f32) -> D2D1_COLOR_F {
+    c.a *= factor.clamp(0.0, 1.0);
+    c
+}
+
+pub struct TextFormats {
+    pub title: IDWriteTextFormat,
+    pub version_center: IDWriteTextFormat,
+    pub section: IDWriteTextFormat,
+    pub body: IDWriteTextFormat,
+    pub body_bold: IDWriteTextFormat,
+    pub body_center: IDWriteTextFormat,
+    pub body_bold_center: IDWriteTextFormat,
+    pub body_wrap: IDWriteTextFormat,
+    pub small: IDWriteTextFormat,
+    pub small_bold: IDWriteTextFormat,
+    pub small_center: IDWriteTextFormat,
+    pub small_right: IDWriteTextFormat,
+    pub small_wrap: IDWriteTextFormat,
+    pub hw_label: IDWriteTextFormat,
+    pub hw_value: IDWriteTextFormat,
+    pub hw_sub: IDWriteTextFormat,
+    pub mono: IDWriteTextFormat,
+}
+
+impl TextFormats {
+    fn create(dw: &IDWriteFactory) -> Result<Self> {
+        let ui_font = "Segoe UI Variable";
+        Ok(Self {
+            title: make_fmt(
+                dw,
+                ui_font,
+                21.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            version_center: make_fmt(
+                dw,
+                ui_font,
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            section: make_fmt(
+                dw,
+                ui_font,
+                14.5,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            body: make_fmt(
+                dw,
+                ui_font,
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            body_bold: make_fmt(
+                dw,
+                ui_font,
+                13.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            body_center: make_fmt(
+                dw,
+                ui_font,
+                13.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            body_bold_center: make_fmt(
+                dw,
+                ui_font,
+                13.2,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            body_wrap: make_fmt(
+                dw,
+                ui_font,
+                12.3,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+            )?,
+            small: make_fmt(
+                dw,
+                ui_font,
+                12.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            small_bold: make_fmt(
+                dw,
+                ui_font,
+                11.8,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            small_center: make_fmt(
+                dw,
+                ui_font,
+                12.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            small_right: make_fmt(
+                dw,
+                ui_font,
+                12.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            small_wrap: make_fmt(
+                dw,
+                ui_font,
+                11.8,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true,
+            )?,
+            hw_label: make_fmt(
+                dw,
+                ui_font,
+                11.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                false,
+            )?,
+            hw_value: make_fmt(
+                dw,
+                ui_font,
+                16.5,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                false,
+            )?,
+            hw_sub: make_fmt(
+                dw,
+                ui_font,
+                11.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                false,
+            )?,
+            mono: make_fmt(
+                dw,
+                "Consolas",
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+        })
+    }
+}
+
+fn make_fmt(
+    dw: &IDWriteFactory,
+    family: &str,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    h_align: DWRITE_TEXT_ALIGNMENT,
+    v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    wrap: bool,
+) -> Result<IDWriteTextFormat> {
+    let mut wide: Vec<u16> = family.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let fmt = dw.CreateTextFormat(
+            windows::core::PCWSTR(wide.as_ptr()),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!(""),
+        )?;
+        fmt.SetTextAlignment(h_align)?;
+        fmt.SetParagraphAlignment(v_align)?;
+        fmt.SetWordWrapping(if wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        })?;
+        if !wrap {
+            if let Ok(ellipsis) = dw.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trim, &ellipsis);
+            }
+        }
+        Ok(fmt)
+    }
+}
+
+pub struct D2DRenderer {
+    d2d: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    round_stroke: ID2D1StrokeStyle,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    fmt: TextFormats,
+    utf16_buf: RefCell<Vec<u16>>,
+    dpi: f32,
+}
+
+impl D2DRenderer {
+    pub fn new(dpi: f32) -> Result<Self> {
+        let d2d: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+        };
+        let round_stroke = unsafe { d2d.CreateStrokeStyle(&stroke_props, None)? };
+        let fmt = TextFormats::create(&dwrite)?;
+        Ok(Self {
+            d2d,
+            _dwrite: dwrite,
+            round_stroke,
+            rt: None,
+            brush: None,
+            fmt,
+            utf16_buf: RefCell::new(Vec::with_capacity(256)),
+            dpi: dpi.max(96.0),
+        })
+    }
+
+    pub fn set_dpi(&mut self, dpi: f32) {
+        self.dpi = dpi.max(96.0);
+        if let Some(rt) = &self.rt {
+            unsafe { rt.SetDpi(self.dpi, self.dpi) };
+        }
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        if let Some(rt) = &self.rt {
+            let size = D2D_SIZE_U {
+                width: width_px,
+                height: height_px,
+            };
+            let _ = unsafe { rt.Resize(&size) };
+        }
+    }
+
+    fn ensure_target(&mut self, hwnd: HWND, width_px: u32, height_px: u32) -> Result<()> {
+        if self.rt.is_some() && self.brush.is_some() {
+            return Ok(());
+        }
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                // D2D1_ALPHA_MODE_IGNORE garantiza superficie 100% opaca sin transparencia residual
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            ..Default::default()
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd,
+            pixelSize: D2D_SIZE_U {
+                width: width_px.max(1),
+                height: height_px.max(1),
+            },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let rt = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)? };
+        let brush = unsafe { rt.CreateSolidColorBrush(&Palette::dark().white, None)? };
+        self.rt = Some(rt);
+        self.brush = Some(brush);
+        Ok(())
+    }
+
+    pub fn render(
+        &mut self,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        state: &AppState,
+        layout: &Layout,
+    ) {
+        if self.ensure_target(hwnd, width_px, height_px).is_err() {
+            return;
+        }
+        let Some(rt) = self.rt.clone() else {
+            return;
+        };
+        let Some(brush) = self.brush.clone() else {
+            return;
+        };
+
+        let ctx = DrawCtx {
+            d2d: &self.d2d,
+            rt: &rt,
+            brush: &brush,
+            round_stroke: &self.round_stroke,
+            fmt: &self.fmt,
+            utf16_buf: &self.utf16_buf,
+            pal: &state.palette,
+            s: tr(state.lang()),
+            state,
+            layout,
+        };
+
+        unsafe {
+            rt.BeginDraw();
+            rt.SetTransform(&matrix_identity());
+            rt.Clear(Some(&state.palette.bg));
+        }
+
+        ctx.draw_header_card();
+        if state.dev_anim > 0.005 {
+            ctx.draw_dev_card();
+        }
+        ctx.draw_profile_card();
+        ctx.draw_log_card();
+        ctx.draw_footer();
+
+        // Scrollbar principal integrada con el tema
+        if layout.page_scrollbar_thumb.h > 0.0 {
+            ctx.draw_scrollbar(
+                layout.page_scrollbar_track,
+                layout.page_scrollbar_thumb,
+                HitId::PageScrollThumb,
+                HitId::PageScrollTrack,
+                ScrollKind::Page,
+            );
+        }
+
+        // Tooltips opacos Direct2D con transición suave
+        if state.state_tooltip_anim > 0.01 {
+            ctx.draw_state_tooltip(state.state_tooltip_anim);
+        }
+
+        if state.dropdown_anim > 0.005 {
+            ctx.draw_profile_dropdown_popup(state.dropdown_anim);
+        }
+        if state.profile_tooltip_anim > 0.01 {
+            ctx.draw_profile_tooltip(state.profile_tooltip_anim);
+        }
+        if state.options_anim > 0.005 {
+            ctx.draw_options_modal(state.options_anim);
+        }
+        if state.changelog_anim > 0.005 {
+            ctx.draw_changelog_modal(state.changelog_anim);
+        }
+        if state.confirm_anim > 0.005 {
+            ctx.draw_confirm_modal(state.confirm_anim);
+        }
+
+        let res = unsafe { rt.EndDraw(None, None) };
+        if let Err(e) = res {
+            if e.code() == HRESULT(D2DERR_RECREATE_TARGET.0) {
+                self.rt = None;
+                self.brush = None;
+            }
+        }
+    }
+}
+
+struct DrawCtx<'a> {
+    d2d: &'a ID2D1Factory,
+    rt: &'a ID2D1HwndRenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    round_stroke: &'a ID2D1StrokeStyle,
+    fmt: &'a TextFormats,
+    utf16_buf: &'a RefCell<Vec<u16>>,
+    pal: &'a Palette,
+    s: &'a Strings,
+    state: &'a AppState,
+    layout: &'a Layout,
+}
+
+impl<'a> DrawCtx<'a> {
+    fn set_color(&self, c: D2D1_COLOR_F) {
+        unsafe { self.brush.SetColor(&c) };
+    }
+
+    fn fill_rr(&self, r: RectF, radius: f32, color: D2D1_COLOR_F) {
+        self.set_color(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe { self.rt.FillRoundedRectangle(&rr, self.brush) };
+    }
+
+    fn stroke_rr(&self, r: RectF, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        self.set_color(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe { self.rt.DrawRoundedRectangle(&rr, self.brush, width, None) };
+    }
+
+    fn draw_card(&self, r: RectF) {
+        self.fill_rr(r, 10.0, self.pal.card);
+        self.stroke_rr(r, 10.0, self.pal.border, 1.0);
+    }
+
+    /// Renderizado de texto DirectWrite reutilizando el búfer UTF-16 (cero asignaciones a 240 Hz).
+    fn draw_text(&self, text: &str, r: RectF, fmt: &IDWriteTextFormat, color: D2D1_COLOR_F) {
+        if r.w <= 1.0 || r.h <= 1.0 || text.is_empty() {
+            return;
+        }
+        let mut buf = self.utf16_buf.borrow_mut();
+        buf.clear();
+        buf.extend(text.encode_utf16());
+        self.set_color(color);
+        unsafe {
+            self.rt.DrawText(
+                &buf,
+                fmt,
+                &r.to_d2d(),
+                self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn draw_scrollbar(
+        &self,
+        track: RectF,
+        thumb: RectF,
+        thumb_hit: HitId,
+        track_hit: HitId,
+        kind: ScrollKind,
+    ) {
+        let dragging = self
+            .state
+            .drag_scroll
+            .map(|d| d.kind == kind)
+            .unwrap_or(false);
+        let hover_t = self
+            .state
+            .hover_level(thumb_hit)
+            .max(self.state.hover_level(track_hit));
+        let radius = track.w * 0.5;
+
+        if hover_t > 0.02 || dragging {
+            let mut trk = self.pal.scroll_track;
+            trk.a *= if dragging { 1.0 } else { hover_t };
+            self.fill_rr(track, radius, trk);
+        }
+        let thumb_col = if dragging {
+            self.pal.scroll_thumb_active
+        } else {
+            lerp_color(self.pal.scroll_thumb, self.pal.scroll_thumb_hover, hover_t)
+        };
+        self.fill_rr(thumb, radius, thumb_col);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &self,
+        id: HitId,
+        r: RectF,
+        text: &str,
+        fill: D2D1_COLOR_F,
+        hover: D2D1_COLOR_F,
+        border: D2D1_COLOR_F,
+        fg: D2D1_COLOR_F,
+        enabled: bool,
+        bold: bool,
+    ) {
+        let ht = if enabled {
+            self.state.hover_level(id)
+        } else {
+            0.0
+        };
+        let pt = if enabled {
+            self.state.press_level(id)
+        } else {
+            0.0
+        };
+        let draw_r = if pt > 0.01 {
+            RectF::new(r.x, r.y + pt * 1.0, r.w, r.h)
+        } else {
+            r
+        };
+        let (bg, bd, tc) = if !enabled {
+            (
+                self.pal.disabled_fill,
+                self.pal.border,
+                self.pal.disabled_text,
+            )
+        } else {
+            let hover_fill = lerp_color(fill, hover, ht);
+            let pressed_fill = lerp_color(hover_fill, self.pal.btn_pressed, pt * 0.35);
+            let bd_col = lerp_color(border, self.pal.border_strong, ht * 0.45);
+            (pressed_fill, bd_col, fg)
+        };
+        self.fill_rr(draw_r, 8.0, bg);
+        self.stroke_rr(draw_r, 8.0, bd, 1.0);
+        let fmt = if bold {
+            &self.fmt.body_bold_center
+        } else {
+            &self.fmt.body_center
+        };
+        self.draw_text(text, draw_r.inset(6.0, 0.0), fmt, tc);
+    }
+
+    /// Barra desplegable con transición suave de hover/press y chevron rotado por matriz Direct2D.
+    fn draw_toggle_bar(&self, id: HitId, r: RectF, expand_anim: f32, text: &str) {
+        let ht = self.state.hover_level(id);
+        let pt = self.state.press_level(id);
+        let bg = lerp_color(
+            lerp_color(self.pal.card_alt, self.pal.btn_hover, ht),
+            self.pal.btn_pressed,
+            pt * 0.45,
+        );
+        let bd = lerp_color(self.pal.border, self.pal.border_strong, ht * 0.7);
+        self.fill_rr(r, 8.0, bg);
+        self.stroke_rr(r, 8.0, bd, 1.0);
+
+        let cx = r.x + 15.0;
+        let cy = r.y + r.h * 0.5;
+        let angle = ease_out_cubic(expand_anim) * std::f32::consts::FRAC_PI_2;
+        self.draw_rotated_chevron(cx, cy, angle, lerp_color(self.pal.text_sub, self.pal.text, ht));
+
+        let tr = RectF::new(r.x + 28.0, r.y, (r.w - 36.0).max(0.0), r.h);
+        self.draw_text(text, tr, &self.fmt.small_bold, self.pal.text);
+    }
+
+    fn draw_rotated_chevron(&self, cx: f32, cy: f32, angle_rad: f32, color: D2D1_COLOR_F) {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        let rot = |lx: f32, ly: f32| D2D_POINT_2F {
+            x: cx + lx * cos_a - ly * sin_a,
+            y: cy + lx * sin_a + ly * cos_a,
+        };
+        let p0 = rot(-2.2, -4.0);
+        let tip = rot(2.8, 0.0);
+        let p2 = rot(-2.2, 4.0);
+        self.set_color(color);
+        unsafe {
+            self.rt.DrawLine(p0, tip, self.brush, 1.8, self.round_stroke);
+            self.rt.DrawLine(tip, p2, self.brush, 1.8, self.round_stroke);
+        }
+    }
+
+    fn draw_checkbox_animated(&self, id: HitId, r: RectF, check_t: f32, label: &str, alpha: f32) {
+        let box_sz = 18.0;
+        let bx = r.x;
+        let by = r.y + (r.h - box_sz) * 0.5;
+        let box_r = RectF::new(bx, by, box_sz, box_sz);
+        let ht = self.state.hover_level(id);
+        let ct = check_t.clamp(0.0, 1.0);
+
+        let off_fill = lerp_color(self.pal.surface_input, self.pal.btn_hover, ht);
+        let fill = scale_alpha(lerp_color(off_fill, self.pal.green, ct), alpha);
+        let bd = scale_alpha(lerp_color(self.pal.border_strong, self.pal.green, ct), alpha);
+        self.fill_rr(box_r, 4.0, fill);
+        self.stroke_rr(box_r, 4.0, bd, if ct > 0.5 { 1.0 } else { 1.2 });
+
+        if ct > 0.05 {
+            self.set_color(scale_alpha(self.pal.white, ct * alpha));
+            unsafe {
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx + 4.2,
+                        y: by + 9.2,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + 7.6,
+                        y: by + 12.8,
+                    },
+                    self.brush,
+                    2.0,
+                    self.round_stroke,
+                );
+                self.rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: bx + 7.6,
+                        y: by + 12.8,
+                    },
+                    D2D_POINT_2F {
+                        x: bx + 13.8,
+                        y: by + 5.2,
+                    },
+                    self.brush,
+                    2.0,
+                    self.round_stroke,
+                );
+            }
+        }
+
+        let lr = RectF::new(
+            bx + box_sz + 10.0,
+            r.y,
+            (r.w - box_sz - 12.0).max(0.0),
+            r.h,
+        );
+        self.draw_text(label, lr, &self.fmt.body, scale_alpha(self.pal.text, alpha));
+    }
+
+    fn draw_checkbox(&self, id: HitId, r: RectF, checked: bool, label: &str) {
+        self.draw_checkbox_animated(id, r, if checked { 1.0 } else { 0.0 }, label, 1.0);
+    }
+
+    fn draw_refresh_icon(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
+        self.set_color(color);
+        if let Ok(path) = unsafe { self.d2d.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { path.Open() } {
+                let start = -0.35_f32;
+                let span = 4.95_f32;
+                let end_a = start + span;
+                let p0 = D2D_POINT_2F {
+                    x: cx + start.cos() * radius,
+                    y: cy + start.sin() * radius,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: cx + end_a.cos() * radius,
+                    y: cy + end_a.sin() * radius,
+                };
+                let arc = D2D1_ARC_SEGMENT {
+                    point: p1,
+                    size: D2D_SIZE_F {
+                        width: radius,
+                        height: radius,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_LARGE,
+                };
+                unsafe {
+                    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        self.rt.DrawGeometry(&path, self.brush, 2.0, self.round_stroke);
+                    }
+                }
+                let wing1_a = end_a - 2.35;
+                let wing2_a = end_a - 0.85;
+                let arrow_len = (radius * 0.62).max(3.6);
+                unsafe {
+                    self.rt.DrawLine(
+                        p1,
+                        D2D_POINT_2F {
+                            x: p1.x + wing1_a.cos() * arrow_len,
+                            y: p1.y + wing1_a.sin() * arrow_len,
+                        },
+                        self.brush,
+                        2.0,
+                        self.round_stroke,
+                    );
+                    self.rt.DrawLine(
+                        p1,
+                        D2D_POINT_2F {
+                            x: p1.x + wing2_a.cos() * arrow_len,
+                            y: p1.y + wing2_a.sin() * arrow_len,
+                        },
+                        self.brush,
+                        2.0,
+                        self.round_stroke,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Halo giratorio estilo Windows 11 (ProgressRing Fluent) con matriz de rotación Direct2D.
+    fn draw_win11_halo_matrix(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        phase: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let stroke_w = if radius >= 7.0 { 2.6 } else { 2.2 };
+
+        let track_col = if self.pal.is_dark {
+            rgba(255, 255, 255, 0.16)
+        } else {
+            rgba(0, 0, 0, 0.14)
+        };
+        self.set_color(track_col);
+        let ring = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt.DrawEllipse(&ring, self.brush, stroke_w * 0.85, None);
+        }
+
+        let breath = (phase * 0.72).sin() * 0.5 + 0.5;
+        let sweep_rad = 1.15 + 2.75 * breath;
+        let rot_rad = phase * 1.65 - 0.55 * breath;
+
+        if let Ok(path) = unsafe { self.d2d.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { path.Open() } {
+                let p0 = D2D_POINT_2F {
+                    x: cx + radius,
+                    y: cy,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: cx + sweep_rad.cos() * radius,
+                    y: cy + sweep_rad.sin() * radius,
+                };
+                let arc = D2D1_ARC_SEGMENT {
+                    point: p1,
+                    size: D2D_SIZE_F {
+                        width: radius,
+                        height: radius,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: if sweep_rad > std::f32::consts::PI {
+                        D2D1_ARC_SIZE_LARGE
+                    } else {
+                        D2D1_ARC_SIZE_SMALL
+                    },
+                };
+                unsafe {
+                    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&arc);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        let rot_mat = matrix_rotation_around(rot_rad, cx, cy);
+                        self.rt.SetTransform(&rot_mat);
+
+                        let mut glow = color;
+                        glow.a = if self.pal.is_dark { 0.26 } else { 0.20 };
+                        self.set_color(glow);
+                        self.rt
+                            .DrawGeometry(&path, self.brush, stroke_w + 2.4, self.round_stroke);
+
+                        self.set_color(color);
+                        self.rt
+                            .DrawGeometry(&path, self.brush, stroke_w, self.round_stroke);
+
+                        self.rt.SetTransform(&matrix_identity());
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_gear_icon(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
+        self.set_color(color);
+        let teeth = 8;
+        let inner_r = radius * 0.72;
+        let outer_r = radius * 1.05;
+        for i in 0..teeth {
+            let a = (i as f32) * (std::f32::consts::TAU / teeth as f32);
+            let p0 = D2D_POINT_2F {
+                x: cx + a.cos() * inner_r,
+                y: cy + a.sin() * inner_r,
+            };
+            let p1 = D2D_POINT_2F {
+                x: cx + a.cos() * outer_r,
+                y: cy + a.sin() * outer_r,
+            };
+            unsafe { self.rt.DrawLine(p0, p1, self.brush, 2.5, self.round_stroke) };
+        }
+        let ring = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: radius * 0.64,
+            radiusY: radius * 0.64,
+        };
+        let hole = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: radius * 0.28,
+            radiusY: radius * 0.28,
+        };
+        unsafe {
+            self.rt.DrawEllipse(&ring, self.brush, 2.2, None);
+            self.rt.DrawEllipse(&hole, self.brush, 1.5, None);
+        }
+    }
+
+    fn draw_icon_square_button(&self, id: HitId, r: RectF, active: bool) {
+        let ht = self.state.hover_level(id);
+        let pt = self.state.press_level(id);
+        let draw_r = RectF::new(r.x, r.y + pt * 0.8, r.w, r.h);
+        let base_fill = if active {
+            lerp_color(self.pal.btn_fill, self.pal.btn_hover, 0.75)
+        } else {
+            lerp_color(self.pal.btn_fill, self.pal.btn_hover, ht)
+        };
+        let fill = lerp_color(base_fill, self.pal.btn_pressed, pt * 0.65);
+        let border = if active {
+            self.pal.accent
+        } else {
+            lerp_color(self.pal.border, self.pal.border_strong, ht)
+        };
+        self.fill_rr(draw_r, 8.0, fill);
+        self.stroke_rr(draw_r, 8.0, border, 1.0);
+    }
+
+    fn draw_header_card(&self) {
+        let l = self.layout;
+        self.draw_card(l.header_card);
+
+        // Título limpio (versión mostrada dentro del menú Opciones)
+        self.draw_text(self.s.app_title, l.title_rect, &self.fmt.title, self.pal.text);
+
+        // Pastilla formalizada de estado del sistema con transición suave de color (semáforo)
+        let pill_ht = self.state.hover_level(HitId::StatePill);
+        self.fill_rr(l.state_pill_rect, 13.0, self.state.pill_bg_color);
+        self.stroke_rr(
+            l.state_pill_rect,
+            13.0,
+            self.state.pill_bd_color,
+            1.0 + pill_ht * 0.6,
+        );
+        self.draw_text(
+            state_label(self.state.lang(), self.state.health_state),
+            l.state_pill_rect,
+            &self.fmt.small_center,
+            self.state.pill_fg_color,
+        );
+
+        // Botón general Refrescar (estado y halo 100 % independientes del botón de disco)
+        let refresh_spinning = self.state.is_refresh_spinning();
+        self.draw_icon_square_button(HitId::BtnRefresh, l.btn_refresh, refresh_spinning);
+        let r_pt = self.state.press_level(HitId::BtnRefresh);
+        let r_cx = l.btn_refresh.x + l.btn_refresh.w * 0.5;
+        let r_cy = l.btn_refresh.y + l.btn_refresh.h * 0.5 + r_pt * 0.8;
+        let halo_col = if self.pal.is_dark {
+            self.pal.accent
+        } else {
+            self.pal.status_blue
+        };
+        if refresh_spinning {
+            self.draw_win11_halo_matrix(r_cx, r_cy, 8.8, self.state.refresh_spin_phase, halo_col);
+        } else {
+            self.draw_refresh_icon(r_cx, r_cy, 8.2, self.pal.text);
+        }
+
+        self.draw_icon_square_button(HitId::BtnOptions, l.btn_options, self.state.options_open);
+        let o_pt = self.state.press_level(HitId::BtnOptions);
+        self.draw_gear_icon(
+            l.btn_options.x + l.btn_options.w * 0.5,
+            l.btn_options.y + l.btn_options.h * 0.5 + o_pt * 0.8,
+            8.6,
+            if self.state.options_open {
+                self.pal.accent
+            } else {
+                self.pal.text
+            },
+        );
+
+        // 5 Monitores de hardware con barras amortiguadas críticamente a 240 Hz
+        let t = &self.state.telemetry;
+        let cpu_disp = self.state.cpu_display_pct();
+        self.draw_hw_tile(
+            l.hw_tiles[0],
+            Some(HitId::HwTile(0)),
+            self.s.hw_cpu,
+            &format!("{:.0}%", cpu_disp.round()),
+            &t.cpu_model,
+            cpu_disp / 100.0,
+            self.metric_color_smooth(cpu_disp, 75.0, 90.0),
+        );
+
+        let ram_disp = self.state.ram_display_pct();
+        let ram_sub = if t.ram_total_gb > 0.1 {
+            format!("{:.1} / {:.0} GB", t.ram_used_gb, t.ram_total_gb)
+        } else {
+            self.s.nd.to_string()
+        };
+        self.draw_hw_tile(
+            l.hw_tiles[1],
+            Some(HitId::HwTile(1)),
+            self.s.hw_ram,
+            &format!("{:.0}%", ram_disp.round()),
+            &ram_sub,
+            ram_disp / 100.0,
+            self.metric_color_smooth(ram_disp, 80.0, 92.0),
+        );
+
+        let disk_disp = self.state.disk_display_pct();
+        let (disk_val, disk_frac) = match t.disk_active_pct {
+            Some(_) => (format!("{:.0}%", disk_disp.round()), disk_disp / 100.0),
+            None => (self.s.nd.to_string(), 0.0),
+        };
+        let disk_sub = if t.disk_model_label.is_empty() {
+            self.s.hw_disk_fallback
+        } else {
+            t.disk_model_label.as_str()
+        };
+        self.draw_hw_tile(
+            l.hw_tiles[2],
+            Some(HitId::HwTile(2)),
+            self.s.hw_disk,
+            &disk_val,
+            disk_sub,
+            disk_frac,
+            self.pal.accent,
+        );
+
+        // GPU: lectura real vía PDH; cuando uso < 0.5 % la barra queda completamente vacía/oscura
+        let gpu_disp = self.state.gpu_display_pct();
+        let gpu_val = format!("{:.0}%", gpu_disp.round());
+        let gpu_sub = if t.gpu_vram_gb > 0.1 {
+            format!("{} · {:.0} GB", t.gpu_short_name, t.gpu_vram_gb.round())
+        } else {
+            t.gpu_short_name.clone()
+        };
+        self.draw_hw_tile(
+            l.hw_tiles[3],
+            Some(HitId::HwTile(3)),
+            self.s.hw_gpu,
+            &gpu_val,
+            &gpu_sub,
+            gpu_disp / 100.0,
+            self.metric_color_smooth(gpu_disp, 82.0, 95.0),
+        );
+
+        // Tile 5: Salud del disco (contenedor pasivo sin resaltado cruzado al hacer hover en el botón)
+        let ssd_r = l.hw_tiles[4];
+        let ssd_spinning = self.state.is_ssd_spinning();
+        self.fill_rr(ssd_r, 8.0, self.pal.card_alt);
+        self.stroke_rr(ssd_r, 8.0, self.pal.border, 1.0);
+
+        let ssd_disp = self.state.ssd_display_pct();
+        let (ssd_val_txt, ssd_bar_col, ssd_frac) = match t.ssd_health_pct {
+            Some(pct) => {
+                let col = if pct >= 80 {
+                    self.pal.green_soft
+                } else if pct >= 50 {
+                    self.pal.amber
+                } else {
+                    self.pal.red
+                };
+                (format!("{pct}%"), col, (ssd_disp / 100.0).clamp(0.0, 1.0))
+            }
+            None => (self.s.nd.to_string(), self.pal.text_muted, 0.0),
+        };
+        let ssd_sub = match t.ssd_temp_c {
+            Some(c) if c > 0 => format!("NVMe · {c} °C"),
+            _ if ssd_spinning => self.s.hw_smart_reading.to_string(),
+            _ => self.s.hw_smart_label.to_string(),
+        };
+
+        self.draw_text(
+            self.s.hw_disk_health,
+            RectF::new(ssd_r.x + 12.0, ssd_r.y + 8.0, ssd_r.w - 46.0, 16.0),
+            &self.fmt.hw_label,
+            self.pal.text_sub,
+        );
+        self.draw_text(
+            &ssd_val_txt,
+            RectF::new(ssd_r.x + 12.0, ssd_r.y + 25.0, ssd_r.w - 46.0, 22.0),
+            &self.fmt.hw_value,
+            ssd_bar_col,
+        );
+        self.draw_text(
+            &ssd_sub,
+            RectF::new(ssd_r.x + 12.0, ssd_r.y + 49.0, ssd_r.w - 24.0, 15.0),
+            &self.fmt.hw_sub,
+            self.pal.text_muted,
+        );
+
+        let bar_r = RectF::new(ssd_r.x + 12.0, ssd_r.bottom() - 8.0, ssd_r.w - 24.0, 4.0);
+        self.fill_rr(bar_r, 2.0, self.pal.surface_input);
+        if ssd_frac >= 0.005 {
+            let fill_w = bar_r.w * ssd_frac;
+            if fill_w >= 2.0 {
+                self.fill_rr(
+                    RectF::new(bar_r.x, bar_r.y, fill_w, bar_r.h),
+                    2.0,
+                    ssd_bar_col,
+                );
+            }
+        }
+
+        // Botón rápido actualizar disco: resaltado y halo 100 % aislados exclusivamente a este control
+        let q_hover = self.state.hover_level(HitId::SsdQuickCheck);
+        let q_press = self.state.press_level(HitId::SsdQuickCheck);
+        let q_rect = RectF::new(
+            l.ssd_quick_btn.x,
+            l.ssd_quick_btn.y + q_press * 0.6,
+            l.ssd_quick_btn.w,
+            l.ssd_quick_btn.h,
+        );
+        let q_base = if ssd_spinning {
+            lerp_color(self.pal.btn_fill, self.pal.btn_hover, 0.75)
+        } else {
+            lerp_color(self.pal.btn_fill, self.pal.btn_hover, q_hover)
+        };
+        let q_fill = lerp_color(q_base, self.pal.btn_pressed, q_press * 0.65);
+        let q_border = if ssd_spinning {
+            halo_col
+        } else {
+            lerp_color(self.pal.border, self.pal.accent, q_hover)
+        };
+        self.fill_rr(q_rect, 6.0, q_fill);
+        self.stroke_rr(q_rect, 6.0, q_border, 1.0);
+        let q_cx = q_rect.x + q_rect.w * 0.5;
+        let q_cy = q_rect.y + q_rect.h * 0.5;
+        if ssd_spinning {
+            self.draw_win11_halo_matrix(q_cx, q_cy, 6.3, self.state.ssd_spin_phase, halo_col);
+        } else {
+            self.draw_refresh_icon(q_cx, q_cy, 5.8, self.pal.text);
+        }
+
+        // Barra desplegable de Especificaciones del sistema (animada con fundido + deslizamiento)
+        self.draw_toggle_bar(
+            HitId::ToggleSpecs,
+            l.btn_toggle_specs,
+            self.state.specs_anim,
+            self.s.toggle_specs,
+        );
+
+        if self.state.specs_anim > 0.005 && l.specs_panel.h > 4.0 {
+            let e = ease_out_cubic(self.state.specs_anim);
+            let sp = l.specs_panel;
+            self.fill_rr(sp, 8.0, self.pal.surface_input);
+            self.stroke_rr(sp, 8.0, self.pal.border, 1.0);
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &sp.inset(2.0, 2.0).to_d2d(),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+            let content_alpha = ((e - 0.15) / 0.85).clamp(0.0, 1.0);
+            let slide_y = -(1.0 - e) * 6.0;
+            let lines = [
+                (self.s.spec_os, self.state.specs.os_line.as_str()),
+                (self.s.spec_cpu, self.state.specs.cpu_line.as_str()),
+                (self.s.spec_gpu, self.state.specs.gpu_line.as_str()),
+                (self.s.spec_ram_mobo, self.state.specs.ram_mobo_line.as_str()),
+                (self.s.spec_disks, self.state.specs.storage_line.as_str()),
+                (
+                    self.s.spec_system,
+                    self.state.specs.firmware_reboot_line.as_str(),
+                ),
+                (self.s.spec_smart, self.state.specs.smart_line.as_str()),
+            ];
+            for (idx, (k, v)) in lines.iter().enumerate() {
+                let ry = sp.y + 8.0 + slide_y + (idx as f32) * 20.5;
+                self.draw_text(
+                    k,
+                    RectF::new(sp.x + 12.0, ry, 86.0, 20.0),
+                    &self.fmt.small_bold,
+                    scale_alpha(self.pal.accent, content_alpha),
+                );
+                self.draw_text(
+                    v,
+                    RectF::new(sp.x + 100.0, ry, (sp.w - 112.0).max(10.0), 20.0),
+                    &self.fmt.small,
+                    scale_alpha(self.pal.text, content_alpha),
+                );
+            }
+            unsafe { self.rt.PopAxisAlignedClip() };
+        }
+    }
+
+    /// Transición suave continua verde -> ámbar -> rojo para barras de rendimiento a 240 Hz.
+    fn metric_color_smooth(&self, pct: f32, warn_at: f32, crit_at: f32) -> D2D1_COLOR_F {
+        let warn_start = (warn_at - 8.0).max(0.0);
+        let crit_start = (crit_at - 6.0).max(warn_at);
+        if pct <= warn_start {
+            self.pal.green_soft
+        } else if pct < warn_at {
+            let t = (pct - warn_start) / (warn_at - warn_start).max(1.0);
+            lerp_color(self.pal.green_soft, self.pal.amber, t)
+        } else if pct < crit_start {
+            self.pal.amber
+        } else if pct < crit_at {
+            let t = (pct - crit_start) / (crit_at - crit_start).max(1.0);
+            lerp_color(self.pal.amber, self.pal.red, t)
+        } else {
+            self.pal.red
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hw_tile(
+        &self,
+        r: RectF,
+        tile_hit: Option<HitId>,
+        title: &str,
+        value: &str,
+        sub: &str,
+        frac: f32,
+        accent: D2D1_COLOR_F,
+    ) {
+        let ht = tile_hit.map(|id| self.state.hover_level(id)).unwrap_or(0.0);
+        let bg = lerp_color(self.pal.card_alt, self.pal.btn_fill, ht * 0.35);
+        let bd = lerp_color(self.pal.border, self.pal.border_strong, ht * 0.75);
+        self.fill_rr(r, 8.0, bg);
+        self.stroke_rr(r, 8.0, bd, 1.0);
+        self.draw_text(
+            title,
+            RectF::new(r.x + 12.0, r.y + 8.0, r.w - 24.0, 16.0),
+            &self.fmt.hw_label,
+            self.pal.text_sub,
+        );
+        self.draw_text(
+            value,
+            RectF::new(r.x + 12.0, r.y + 25.0, r.w - 24.0, 22.0),
+            &self.fmt.hw_value,
+            self.pal.text,
+        );
+        self.draw_text(
+            sub,
+            RectF::new(r.x + 12.0, r.y + 49.0, r.w - 24.0, 15.0),
+            &self.fmt.hw_sub,
+            self.pal.text_muted,
+        );
+        let bar_r = RectF::new(r.x + 12.0, r.bottom() - 8.0, r.w - 24.0, 4.0);
+        self.fill_rr(bar_r, 2.0, self.pal.surface_input);
+
+        // Regla estricta: si < 0.5 % la barra queda completamente vacía/oscura sin pastilla residual
+        let f = frac.clamp(0.0, 1.0);
+        if f >= 0.005 {
+            let fill_w = bar_r.w * f;
+            if fill_w >= 2.0 {
+                self.fill_rr(RectF::new(bar_r.x, bar_r.y, fill_w, bar_r.h), 2.0, accent);
+            }
+        }
+    }
+
+    /// Tooltip Direct2D 100 % opaco al pasar el cursor sobre la pastilla de estado (con animación suave).
+    fn draw_state_tooltip(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let reasons: Vec<&str> = if self.state.health_reasons.is_empty() {
+            vec![self.s.tooltip_all_normal]
+        } else {
+            self.state
+                .health_reasons
+                .iter()
+                .map(String::as_str)
+                .collect()
+        };
+
+        let tip_w = 358.0_f32.min(l.viewport_w - 32.0);
+        let row_h = 20.0;
+        let tip_h = (44.0 + (reasons.len() as f32) * row_h + 10.0).min(l.viewport_h - 24.0);
+        let mut tip_x = l.state_pill_rect.x;
+        if tip_x + tip_w > l.viewport_w - 16.0 {
+            tip_x = (l.viewport_w - tip_w - 16.0).max(16.0);
+        }
+        let max_y = (l.viewport_h - tip_h - 8.0).max(8.0);
+        let tip_y = (l.state_pill_rect.bottom() + 8.0).clamp(8.0, max_y);
+        let slide = -(1.0 - e) * 5.0;
+        let tip_r = RectF::new(tip_x, tip_y + slide, tip_w, tip_h);
+
+        let accent = match self.state.health_state {
+            SystemHealthState::Optimo => self.pal.green_soft,
+            SystemHealthState::Advertencia | SystemHealthState::NoOptimo => self.pal.amber_soft,
+            SystemHealthState::Critico => self.pal.red_soft,
+        };
+
+        self.fill_rr(tip_r, 8.0, scale_alpha(self.pal.tooltip_bg, e));
+        self.stroke_rr(tip_r, 8.0, scale_alpha(accent, e), 1.2);
+
+        let hdr = format!(
+            "{}: {} ({}/100)",
+            self.s.tooltip_state_prefix,
+            state_label(self.state.lang(), self.state.health_state),
+            self.state.health_score
+        );
+        self.draw_text(
+            &hdr,
+            RectF::new(tip_r.x + 12.0, tip_r.y + 10.0, tip_r.w - 24.0, 22.0),
+            &self.fmt.small_bold,
+            scale_alpha(accent, e),
+        );
+
+        for (i, reason) in reasons.iter().enumerate() {
+            let line = format!("• {reason}");
+            let ry = tip_r.y + 36.0 + (i as f32) * row_h;
+            if ry + row_h > tip_r.bottom() - 4.0 {
+                break;
+            }
+            self.draw_text(
+                &line,
+                RectF::new(tip_r.x + 12.0, ry, tip_r.w - 24.0, row_h),
+                &self.fmt.small,
+                scale_alpha(self.pal.text, e),
+            );
+        }
+    }
+
+    /// [MEJORA Fase 2] Tooltip Direct2D opaco con el desglose exacto del perfil seleccionado/previsualizado.
+    fn draw_profile_tooltip(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let lang = self.state.lang();
+        let prof = self.state.tooltip_profile_preview;
+        let bullets = profile_tooltip_lines(lang, prof);
+
+        let tip_w = 410.0_f32.min(l.viewport_w - 32.0);
+        let row_h = 19.0;
+        let tip_h = (44.0 + (bullets.len() as f32) * row_h + 10.0).min(l.viewport_h - 24.0);
+
+        let (mut tip_x, base_y) = if self.state.profile_dropdown_open {
+            // Al lado derecho del menú desplegable si cabe; si no, debajo del popup
+            let right_candidate = l.dropdown_popup.right() + 10.0;
+            if right_candidate + tip_w <= l.viewport_w - 16.0 {
+                (right_candidate, l.dropdown_popup.y)
+            } else {
+                (l.dropdown_popup.x, l.dropdown_popup.bottom() + 6.0)
+            }
+        } else {
+            (l.profile_dropdown.x, l.profile_dropdown.bottom() + 8.0)
+        };
+        if tip_x + tip_w > l.viewport_w - 16.0 {
+            tip_x = (l.viewport_w - tip_w - 16.0).max(16.0);
+        }
+        let max_y = (l.viewport_h - tip_h - 8.0).max(8.0);
+        let tip_y = base_y.clamp(8.0, max_y);
+        let slide = -(1.0 - e) * 4.0;
+        let tip_r = RectF::new(tip_x, tip_y + slide, tip_w, tip_h);
+
+        let accent = match prof {
+            Profile::Basico => self.pal.green_soft,
+            Profile::Estandar => self.pal.accent,
+            Profile::Profundo => self.pal.amber_soft,
+        };
+
+        self.fill_rr(tip_r, 8.0, scale_alpha(self.pal.tooltip_bg, e));
+        self.stroke_rr(tip_r, 8.0, scale_alpha(accent, e), 1.2);
+
+        let hdr = format!(
+            "{}: {}",
+            self.s.profile_tooltip_hdr,
+            profile_label(lang, prof)
+        );
+        self.draw_text(
+            &hdr,
+            RectF::new(tip_r.x + 12.0, tip_r.y + 10.0, tip_r.w - 24.0, 22.0),
+            &self.fmt.small_bold,
+            scale_alpha(accent, e),
+        );
+
+        for (i, bullet) in bullets.iter().enumerate() {
+            let line = format!("• {bullet}");
+            let ry = tip_r.y + 35.0 + (i as f32) * row_h;
+            if ry + row_h > tip_r.bottom() - 4.0 {
+                break;
+            }
+            self.draw_text(
+                &line,
+                RectF::new(tip_r.x + 12.0, ry, tip_r.w - 24.0, row_h),
+                &self.fmt.small,
+                scale_alpha(self.pal.text, e),
+            );
+        }
+    }
+
+    fn draw_dev_card(&self) {
+        let l = self.layout;
+        if l.dev_card.h < 6.0 {
+            return;
+        }
+        let e = ease_out_cubic(self.state.dev_anim);
+        self.draw_card(l.dev_card);
+        unsafe {
+            self.rt.PushAxisAlignedClip(
+                &l.dev_card.inset(2.0, 2.0).to_d2d(),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        let content_alpha = ((e - 0.12) / 0.88).clamp(0.0, 1.0);
+        self.draw_text(
+            self.s.dev_header,
+            l.dev_header,
+            &self.fmt.section,
+            scale_alpha(self.pal.accent, content_alpha),
+        );
+        self.draw_button(
+            HitId::DevClose,
+            l.dev_close,
+            "×",
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            true,
+        );
+        self.draw_checkbox_animated(
+            HitId::DevSimMode,
+            l.dev_chk_sim,
+            if self.state.simulation_mode { 1.0 } else { 0.0 },
+            self.s.dev_sim_mode,
+            content_alpha,
+        );
+        self.draw_checkbox_animated(
+            HitId::DevVerbose,
+            l.dev_chk_verbose,
+            if self.state.verbose { 1.0 } else { 0.0 },
+            self.s.dev_verbose,
+            content_alpha,
+        );
+        self.draw_button(
+            HitId::DevOpenLogs,
+            l.dev_btn_logs,
+            self.s.dev_open_logs,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::DevForceSmart,
+            l.dev_btn_smart,
+            self.s.dev_reload_smart,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::DevExportDiag,
+            l.dev_btn_export,
+            self.s.dev_export_diag,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::DevTestError,
+            l.dev_btn_err,
+            if self.state.dev_error_test {
+                self.s.dev_reset_error
+            } else {
+                self.s.dev_test_error
+            },
+            self.pal.red,
+            self.pal.red_hover,
+            self.pal.red,
+            self.pal.white,
+            true,
+            true,
+        );
+        unsafe { self.rt.PopAxisAlignedClip() };
+    }
+
+    fn draw_profile_card(&self) {
+        let l = self.layout;
+        let lang = self.state.lang();
+        self.draw_card(l.profile_card);
+
+        self.draw_text(
+            self.s.profile_label,
+            l.profile_label,
+            &self.fmt.section,
+            self.pal.text,
+        );
+
+        let dd = l.profile_dropdown;
+        let dd_ht = self
+            .state
+            .hover_level(HitId::ProfileDropdown)
+            .max(self.state.dropdown_anim);
+        let dd_pt = self.state.press_level(HitId::ProfileDropdown);
+        let dd_bg = lerp_color(
+            lerp_color(self.pal.surface_input, self.pal.btn_hover, dd_ht),
+            self.pal.btn_pressed,
+            dd_pt * 0.4,
+        );
+        let dd_bd = lerp_color(
+            self.pal.border_strong,
+            self.pal.accent,
+            self.state.dropdown_anim.max(dd_ht * 0.45),
+        );
+        self.fill_rr(dd, 8.0, dd_bg);
+        self.stroke_rr(dd, 8.0, dd_bd, 1.0);
+        self.draw_text(
+            profile_label(lang, self.state.profile),
+            RectF::new(dd.x + 12.0, dd.y, dd.w - 34.0, dd.h),
+            &self.fmt.body_bold,
+            self.pal.text,
+        );
+        let ax = dd.right() - 16.0;
+        let ay = dd.y + dd.h * 0.5;
+        let dd_angle = std::f32::consts::FRAC_PI_2
+            + ease_out_cubic(self.state.dropdown_arrow_anim) * std::f32::consts::PI;
+        self.draw_rotated_chevron(ax, ay, dd_angle, self.pal.text_sub);
+
+        self.draw_button(
+            HitId::BtnOptimize,
+            l.btn_optimize,
+            self.s.btn_general_opt,
+            self.pal.card_alt,
+            self.pal.btn_hover,
+            self.pal.green,
+            self.pal.green_soft,
+            !self.state.is_running(),
+            true,
+        );
+
+        self.draw_text(
+            profile_desc(lang, self.state.profile),
+            l.profile_desc,
+            &self.fmt.small,
+            self.pal.text_sub,
+        );
+
+        // [MEJORA Fase 2] Banda compacta de áreas limpiadas por el perfil activo
+        let (areas_bg, areas_fg) = match self.state.profile {
+            Profile::Basico => (self.pal.green_pill_bg, self.pal.green_soft),
+            Profile::Estandar => (self.pal.accent_pill_bg, self.pal.accent),
+            Profile::Profundo => (self.pal.amber_pill_bg, self.pal.amber_soft),
+        };
+        self.fill_rr(l.profile_areas, 6.0, areas_bg);
+        self.draw_text(
+            profile_areas(lang, self.state.profile),
+            l.profile_areas.inset(10.0, 0.0),
+            &self.fmt.small_bold,
+            areas_fg,
+        );
+
+        let toggle_label = fmt_tasks_toggle(lang, self.state.selected_task_count());
+        self.draw_toggle_bar(
+            HitId::ToggleTasks,
+            l.btn_toggle_tasks,
+            self.state.tasks_anim,
+            &toggle_label,
+        );
+
+        if self.state.tasks_anim > 0.005 && l.tasks_panel.h > 4.0 {
+            let e = ease_out_cubic(self.state.tasks_anim);
+            let content_alpha = ((e - 0.12) / 0.88).clamp(0.0, 1.0);
+            unsafe {
+                self.rt.PushAxisAlignedClip(
+                    &l.tasks_panel.to_d2d(),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
+            self.draw_text(
+                self.s.tasks_col_clean,
+                l.task_col1_hdr,
+                &self.fmt.small_bold,
+                scale_alpha(self.pal.accent, content_alpha),
+            );
+            self.draw_text(
+                self.s.tasks_col_repair,
+                l.task_col2_hdr,
+                &self.fmt.small_bold,
+                scale_alpha(self.pal.accent, content_alpha),
+            );
+            for (i, &label) in self.s.task_labels.iter().enumerate() {
+                self.draw_checkbox_animated(
+                    HitId::TaskCheck(i),
+                    l.task_checks[i],
+                    self.state.task_check_anim[i],
+                    label,
+                    content_alpha,
+                );
+            }
+            unsafe { self.rt.PopAxisAlignedClip() };
+        }
+    }
+
+    fn draw_log_card(&self) {
+        let l = self.layout;
+        let lang = self.state.lang();
+        self.draw_card(l.log_card);
+
+        let log_title = if self.state.log_lines.is_empty() {
+            self.s.log_title.to_string()
+        } else {
+            format!("{} ({})", self.s.log_title, self.state.log_lines.len())
+        };
+        self.draw_toggle_bar(
+            HitId::ToggleLog,
+            l.btn_toggle_log,
+            self.state.log_anim,
+            &log_title,
+        );
+
+        let ap = l.activity_pill;
+        self.fill_rr(ap, 8.0, self.pal.surface_input);
+        self.stroke_rr(ap, 8.0, self.pal.border, 1.0);
+        let dot_col = match self.state.run_state {
+            RunVisualState::Idle => self.pal.text_muted,
+            RunVisualState::Running | RunVisualState::Completed => self.pal.green_soft,
+            RunVisualState::Cancelled => self.pal.amber,
+            RunVisualState::Error => self.pal.red,
+        };
+        let dot_cx = ap.x + 14.0;
+        let dot_cy = ap.y + ap.h * 0.5;
+        if self.state.is_running() && !self.state.background_mode {
+            let pulse = (self.state.status_pulse.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let mut glow = dot_col;
+            glow.a = 0.30 * (1.0 - pulse * 0.65);
+            self.set_color(glow);
+            unsafe {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: dot_cx,
+                            y: dot_cy,
+                        },
+                        radiusX: 5.5 + 3.2 * pulse,
+                        radiusY: 5.5 + 3.2 * pulse,
+                    },
+                    self.brush,
+                );
+            }
+        }
+        self.set_color(dot_col);
+        unsafe {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: dot_cx,
+                        y: dot_cy,
+                    },
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                },
+                self.brush,
+            );
+        }
+        let pill_txt_col = match self.state.run_state {
+            RunVisualState::Cancelled => self.pal.amber_soft,
+            RunVisualState::Error => self.pal.red_soft,
+            RunVisualState::Completed => self.pal.green_soft,
+            _ => self.pal.text,
+        };
+        self.draw_text(
+            &self.state.activity_text,
+            RectF::new(ap.x + 26.0, ap.y, (ap.w - 34.0).max(10.0), ap.h),
+            &self.fmt.small_bold,
+            pill_txt_col,
+        );
+
+        // Viewport 100% OPACO Direct2D del Registro de actividad (re-traducido en caliente según idioma)
+        if self.state.log_anim > 0.005 && l.log_viewport.h > 8.0 {
+            let e = ease_out_cubic(self.state.log_anim);
+            let content_alpha = ((e - 0.12) / 0.88).clamp(0.0, 1.0);
+            let vp = l.log_viewport;
+            self.fill_rr(vp, 8.0, self.pal.log_bg);
+            self.stroke_rr(vp, 8.0, self.pal.border, 1.0);
+
+            let clip_r = vp.inset(10.0, 8.0);
+            if clip_r.h > 2.0 {
+                unsafe {
+                    self.rt
+                        .PushAxisAlignedClip(&clip_r.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                if self.state.log_lines.is_empty() {
+                    self.draw_text(
+                        self.s.log_empty,
+                        RectF::new(clip_r.x, clip_r.y, clip_r.w, 22.0),
+                        &self.fmt.mono,
+                        scale_alpha(self.pal.text_muted, content_alpha),
+                    );
+                } else {
+                    let line_h = 20.0;
+                    let first_idx = ((self.state.log_scroll_y / line_h).floor() as usize)
+                        .min(self.state.log_lines.len());
+                    let max_visible = ((clip_r.h / line_h).ceil() as usize) + 2;
+                    let end_idx = (first_idx + max_visible).min(self.state.log_lines.len());
+                    for idx in first_idx..end_idx {
+                        let entry = &self.state.log_lines[idx];
+                        let y = clip_r.y + (idx as f32) * line_h - self.state.log_scroll_y;
+                        let col = match entry.level {
+                            LogLevel::Ok => self.pal.green_soft,
+                            LogLevel::Warn => self.pal.amber_soft,
+                            LogLevel::Error => self.pal.red_soft,
+                            LogLevel::Section => self.pal.accent,
+                            LogLevel::Info => self.pal.text,
+                        };
+                        let rendered = entry.format_line(lang);
+                        self.draw_text(
+                            &rendered,
+                            RectF::new(clip_r.x, y, (clip_r.w - 16.0).max(10.0), line_h),
+                            &self.fmt.mono,
+                            scale_alpha(col, content_alpha),
+                        );
+                    }
+                }
+                unsafe { self.rt.PopAxisAlignedClip() };
+            }
+
+            if l.log_scrollbar_thumb.h > 0.0 {
+                self.draw_scrollbar(
+                    l.log_scrollbar_track,
+                    l.log_scrollbar_thumb,
+                    HitId::LogScrollThumb,
+                    HitId::LogScrollTrack,
+                    ScrollKind::Log,
+                );
+            }
+        }
+    }
+
+    fn draw_footer(&self) {
+        let l = self.layout;
+
+        // 1. Barra de progreso dinámica a 240 Hz con transición suave de color y shimmer en primer plano
+        let pb = l.progress_bar;
+        self.fill_rr(pb, 8.0, self.pal.surface_input);
+        self.stroke_rr(pb, 8.0, self.pal.border, 1.0);
+
+        let fill_col = self.state.progress_fill_color;
+        let frac = (self.state.progress_display / 100.0).clamp(0.0, 1.0);
+        let active_fg_shimmer = self.state.is_running() && !self.state.background_mode;
+
+        if frac >= 0.005 {
+            let fill_r = RectF::new(pb.x + 1.0, pb.y + 1.0, (pb.w - 2.0) * frac, pb.h - 2.0);
+            if fill_r.w >= 2.0 {
+                self.fill_rr(fill_r, 7.0, fill_col);
+
+                if active_fg_shimmer {
+                    unsafe {
+                        self.rt.PushAxisAlignedClip(
+                            &fill_r.to_d2d(),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        );
+                    }
+                    let wave_w = (pb.w * 0.25).clamp(80.0, 210.0);
+                    let wave_x = pb.x + (pb.w + wave_w) * self.state.shimmer_phase - wave_w;
+                    let mut outer_glow = self.pal.shimmer_glow;
+                    outer_glow.a *= 0.45;
+                    self.fill_rr(
+                        RectF::new(wave_x, fill_r.y, wave_w, fill_r.h),
+                        6.0,
+                        outer_glow,
+                    );
+                    self.fill_rr(
+                        RectF::new(wave_x + wave_w * 0.28, fill_r.y, wave_w * 0.44, fill_r.h),
+                        5.0,
+                        self.pal.shimmer_glow,
+                    );
+                    let edge_w = 10.0_f32.min(fill_r.w);
+                    let mut tip = self.pal.shimmer_glow;
+                    tip.a *= 0.55;
+                    self.fill_rr(
+                        RectF::new(fill_r.right() - edge_w, fill_r.y, edge_w, fill_r.h),
+                        4.0,
+                        tip,
+                    );
+                    unsafe { self.rt.PopAxisAlignedClip() };
+                }
+            }
+        } else if active_fg_shimmer {
+            let inner = pb.inset(1.0, 1.0);
+            unsafe {
+                self.rt
+                    .PushAxisAlignedClip(&inner.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let wave_w = (pb.w * 0.22).clamp(68.0, 160.0);
+            let wave_x = pb.x + (pb.w + wave_w) * self.state.shimmer_phase - wave_w;
+            let mut soft = self.pal.green;
+            soft.a = 0.30;
+            self.fill_rr(RectF::new(wave_x, inner.y, wave_w, inner.h), 6.0, soft);
+            unsafe { self.rt.PopAxisAlignedClip() };
+        }
+
+        let pct_int = self.state.progress_display.round() as i32;
+        let pb_label = if self.state.run_state == RunVisualState::Cancelled {
+            format!("{} ({pct_int}%)", self.s.status_cancelled_label)
+        } else if !self.state.eta_text.is_empty() {
+            format!("{pct_int}% · {}", self.state.eta_text)
+        } else {
+            format!("{pct_int}%")
+        };
+        let pb_txt_col = if frac >= 0.45 {
+            self.pal.white
+        } else {
+            self.pal.text
+        };
+        self.draw_text(&pb_label, pb, &self.fmt.small_center, pb_txt_col);
+
+        // 2. Botonera inferior
+        if self.state.is_running() && l.btn_background.w > 0.0 {
+            if self.state.background_mode {
+                self.draw_button(
+                    HitId::BtnBackground,
+                    l.btn_background,
+                    self.s.btn_background_active,
+                    self.pal.accent_pill_bg,
+                    self.pal.btn_hover,
+                    self.pal.accent,
+                    self.pal.accent,
+                    true,
+                    true,
+                );
+            } else {
+                self.draw_button(
+                    HitId::BtnBackground,
+                    l.btn_background,
+                    self.s.btn_background,
+                    self.pal.btn_fill,
+                    self.pal.btn_hover,
+                    self.pal.border_strong,
+                    self.pal.text,
+                    true,
+                    false,
+                );
+            }
+        } else if should_show_safe_close_notice(self.state.run_state) && l.safe_close_pill.w > 0.0 {
+            let sr = l.safe_close_pill;
+            self.fill_rr(sr, 14.0, self.pal.card);
+            self.stroke_rr(sr, 14.0, self.pal.border, 1.0);
+            self.draw_text(
+                self.s.safe_to_close,
+                sr.inset(8.0, 0.0),
+                &self.fmt.small_center,
+                self.pal.text_sub,
+            );
+        }
+
+        self.draw_button(
+            HitId::BtnCancel,
+            l.btn_cancel,
+            self.s.btn_cancel,
+            self.pal.amber,
+            self.pal.amber_hover,
+            self.pal.amber,
+            self.pal.white,
+            self.state.is_running(),
+            true,
+        );
+
+        let run_label = if self.state.simulation_mode {
+            self.s.btn_sim_maint
+        } else {
+            self.s.btn_start_maint
+        };
+        self.draw_button(
+            HitId::BtnRun,
+            l.btn_run,
+            run_label,
+            self.pal.green,
+            self.pal.green_hover,
+            self.pal.green,
+            self.pal.white,
+            !self.state.is_running(),
+            true,
+        );
+
+        // 3. Barra inferior azul Fluent Windows 11 con transición suave de color (Azul / Ámbar / Rojo)
+        let sb = l.status_bar;
+        let sb_fill = self.state.status_bg_color;
+        let sb_bd = self.state.status_bd_color;
+        let sb_fg = self.state.status_fg_color;
+        self.fill_rr(sb, 8.0, sb_fill);
+        self.stroke_rr(sb, 8.0, sb_bd, 1.0);
+
+        self.set_color(sb_fg);
+        unsafe {
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: sb.x + 16.0,
+                        y: sb.y + sb.h * 0.5,
+                    },
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                },
+                self.brush,
+            );
+        }
+
+        let right_reserve = if self.state.status_right_text.is_empty() {
+            14.0
+        } else {
+            200.0
+        };
+        self.draw_text(
+            &self.state.status_text,
+            RectF::new(
+                sb.x + 28.0,
+                sb.y,
+                (sb.w - 28.0 - right_reserve).max(40.0),
+                sb.h,
+            ),
+            &self.fmt.body_bold,
+            sb_fg,
+        );
+        if !self.state.status_right_text.is_empty() {
+            self.draw_text(
+                &self.state.status_right_text,
+                RectF::new(sb.right() - 196.0, sb.y, 184.0, sb.h),
+                &self.fmt.small_right,
+                sb_fg,
+            );
+        }
+    }
+
+    fn draw_profile_dropdown_popup(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let lang = self.state.lang();
+        let pop = l.dropdown_popup;
+        let cur_h = (pop.h * e).max(2.0);
+        let clip_r = RectF::new(pop.x - 1.0, pop.y - 1.0, pop.w + 2.0, cur_h + 2.0);
+        let slide = -(1.0 - e) * 8.0;
+
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&clip_r.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.rt.SetTransform(&matrix_translation(0.0, slide));
+        }
+
+        self.fill_rr(pop, 8.0, self.pal.card);
+        self.stroke_rr(pop, 8.0, self.pal.border_strong, 1.2);
+        let profiles = [Profile::Basico, Profile::Estandar, Profile::Profundo];
+        for (i, prof) in profiles.iter().enumerate() {
+            let item_r = l.dropdown_items[i];
+            let selected = self.state.profile == *prof;
+            let ht = self.state.hover_level(HitId::ProfileOption(i));
+            let base = if selected {
+                self.pal.green_pill_bg
+            } else {
+                self.pal.card
+            };
+            let bg = lerp_color(base, self.pal.btn_hover, ht);
+            self.fill_rr(item_r, 6.0, bg);
+            self.draw_text(
+                profile_label(lang, *prof),
+                RectF::new(item_r.x + 10.0, item_r.y, item_r.w - 20.0, item_r.h),
+                if selected {
+                    &self.fmt.body_bold
+                } else {
+                    &self.fmt.body
+                },
+                if selected {
+                    self.pal.green_soft
+                } else {
+                    self.pal.text
+                },
+            );
+        }
+
+        unsafe {
+            self.rt.SetTransform(&matrix_identity());
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    fn draw_options_modal(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let mut scrim = self.pal.scrim;
+        scrim.a *= e;
+        self.fill_rr(
+            RectF::new(0.0, 0.0, l.viewport_w, l.viewport_h),
+            0.0,
+            scrim,
+        );
+
+        let om = l.options_modal;
+        let scale = 0.965 + 0.035 * e;
+        let slide_y = (1.0 - e) * 14.0;
+        let mat = matrix_scale_translate_around(
+            scale,
+            om.x + om.w * 0.5,
+            om.y + om.h * 0.5,
+            0.0,
+            slide_y,
+        );
+        unsafe {
+            self.rt.SetTransform(&mat);
+        }
+
+        self.fill_rr(om, 12.0, self.pal.card);
+        self.stroke_rr(om, 12.0, self.pal.border_strong, 1.2);
+
+        let mx = om.x + 22.0;
+        let mw = om.w - 44.0;
+        let my = om.y + 18.0;
+        self.draw_text(
+            self.s.options_title,
+            RectF::new(mx, my, mw - 40.0, 28.0),
+            &self.fmt.title,
+            self.pal.text,
+        );
+        self.draw_button(
+            HitId::OptionsClose,
+            l.options_close,
+            "×",
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            true,
+        );
+
+        self.draw_text(
+            self.s.options_theme_hdr,
+            RectF::new(mx, l.opt_theme_auto.y - 22.0, mw, 20.0),
+            &self.fmt.small_bold,
+            self.pal.accent,
+        );
+        self.draw_segment_btn(
+            HitId::OptThemeAuto,
+            l.opt_theme_auto,
+            self.s.theme_auto,
+            self.state.settings.theme_mode == ThemeMode::Auto,
+        );
+        self.draw_segment_btn(
+            HitId::OptThemeDark,
+            l.opt_theme_dark,
+            self.s.theme_dark,
+            self.state.settings.theme_mode == ThemeMode::Dark,
+        );
+        self.draw_segment_btn(
+            HitId::OptThemeLight,
+            l.opt_theme_light,
+            self.s.theme_light,
+            self.state.settings.theme_mode == ThemeMode::Light,
+        );
+
+        self.draw_text(
+            self.s.options_lang_hdr,
+            RectF::new(mx, l.opt_lang_auto.y - 22.0, mw, 20.0),
+            &self.fmt.small_bold,
+            self.pal.accent,
+        );
+        self.draw_segment_btn(
+            HitId::OptLangAuto,
+            l.opt_lang_auto,
+            self.s.lang_auto,
+            self.state.settings.language == LanguagePreference::Auto,
+        );
+        self.draw_segment_btn(
+            HitId::OptLangEs,
+            l.opt_lang_es,
+            Language::Es.display_name(),
+            self.state.settings.language == LanguagePreference::Es,
+        );
+        self.draw_segment_btn(
+            HitId::OptLangEn,
+            l.opt_lang_en,
+            Language::En.display_name(),
+            self.state.settings.language == LanguagePreference::En,
+        );
+
+        self.draw_text(
+            self.s.options_prefs_hdr,
+            RectF::new(mx, l.opt_chk_notify.y - 22.0, mw, 20.0),
+            &self.fmt.small_bold,
+            self.pal.accent,
+        );
+        self.draw_checkbox(
+            HitId::OptNotifyDone,
+            l.opt_chk_notify,
+            self.state.settings.notify_on_complete,
+            self.s.opt_notify_done,
+        );
+
+        self.draw_text(
+            self.s.options_logs_hdr,
+            RectF::new(mx, l.opt_btn_open_logs.y - 22.0, mw, 20.0),
+            &self.fmt.small_bold,
+            self.pal.accent,
+        );
+        self.draw_button(
+            HitId::OptOpenLogs,
+            l.opt_btn_open_logs,
+            self.s.opt_open_logs,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::OptPurgeLogs,
+            l.opt_btn_purge_logs,
+            self.s.opt_purge_logs,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::OptExportDiag,
+            l.opt_btn_export_diag,
+            self.s.opt_export_diag,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::OptToggleDevTools,
+            l.opt_btn_devtools,
+            if self.state.dev_tools_open {
+                self.s.opt_hide_devtools
+            } else {
+                self.s.opt_show_devtools
+            },
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            false,
+        );
+
+        let chg_r = l.opt_btn_changelog;
+        let chg_ht = self.state.hover_level(HitId::OptViewChangelog);
+        let chg_pt = self.state.press_level(HitId::OptViewChangelog);
+        let draw_chg = RectF::new(chg_r.x, chg_r.y + chg_pt * 0.8, chg_r.w, chg_r.h);
+        let chg_bg = lerp_color(
+            lerp_color(self.pal.btn_fill, self.pal.btn_hover, chg_ht),
+            self.pal.btn_pressed,
+            chg_pt * 0.55,
+        );
+        self.fill_rr(draw_chg, 8.0, chg_bg);
+        self.stroke_rr(draw_chg, 8.0, self.pal.border, 1.0);
+        self.draw_text(
+            self.s.opt_view_changes,
+            RectF::new(draw_chg.x + 8.0, draw_chg.y + 6.0, draw_chg.w - 16.0, 20.0),
+            &self.fmt.body_center,
+            self.pal.text,
+        );
+        let ver_line = fmt_version_label(self.state.lang(), APP_VERSION);
+        self.draw_text(
+            &ver_line,
+            RectF::new(draw_chg.x + 8.0, draw_chg.y + 27.0, draw_chg.w - 16.0, 17.0),
+            &self.fmt.version_center,
+            self.pal.text_muted,
+        );
+
+        unsafe {
+            self.rt.SetTransform(&matrix_identity());
+        }
+    }
+
+    fn draw_segment_btn(&self, id: HitId, r: RectF, label: &str, active: bool) {
+        if active {
+            self.draw_button(
+                id,
+                r,
+                label,
+                self.pal.green,
+                self.pal.green_hover,
+                self.pal.green,
+                self.pal.white,
+                true,
+                true,
+            );
+        } else {
+            self.draw_button(
+                id,
+                r,
+                label,
+                self.pal.btn_fill,
+                self.pal.btn_hover,
+                self.pal.border,
+                self.pal.text,
+                true,
+                false,
+            );
+        }
+    }
+
+    /// Modal Direct2D 100 % opaco del visor de novedades embebido (`Changelog-1.0.0.json` localizado).
+    fn draw_changelog_modal(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let doc = &self.state.changelog;
+        let mut scrim = self.pal.scrim;
+        scrim.a *= e;
+        self.fill_rr(
+            RectF::new(0.0, 0.0, l.viewport_w, l.viewport_h),
+            0.0,
+            scrim,
+        );
+
+        let cm = l.changelog_modal;
+        let scale = 0.965 + 0.035 * e;
+        let slide_y = (1.0 - e) * 14.0;
+        let mat = matrix_scale_translate_around(
+            scale,
+            cm.x + cm.w * 0.5,
+            cm.y + cm.h * 0.5,
+            0.0,
+            slide_y,
+        );
+        unsafe {
+            self.rt.SetTransform(&mat);
+        }
+
+        self.fill_rr(cm, 12.0, self.pal.card);
+        self.stroke_rr(cm, 12.0, self.pal.border_strong, 1.2);
+
+        let hdr = if doc.date.is_empty() {
+            format!("{}{}", self.s.changelog_modal_prefix, doc.version)
+        } else {
+            format!(
+                "{}{} ({})",
+                self.s.changelog_modal_prefix, doc.version, doc.date
+            )
+        };
+        self.draw_text(
+            &hdr,
+            RectF::new(cm.x + 20.0, cm.y + 16.0, cm.w - 76.0, 28.0),
+            &self.fmt.title,
+            self.pal.text,
+        );
+        self.draw_button(
+            HitId::ChangelogClose,
+            l.changelog_close,
+            "×",
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            true,
+        );
+
+        let sum_r = RectF::new(cm.x + 20.0, cm.y + 52.0, cm.w - 40.0, 50.0);
+        self.fill_rr(sum_r, 8.0, self.pal.surface_input);
+        self.stroke_rr(sum_r, 8.0, self.pal.border, 1.0);
+        self.draw_text(
+            &doc.summary,
+            sum_r.inset(12.0, 8.0),
+            &self.fmt.small_wrap,
+            self.pal.text_sub,
+        );
+
+        let vp = l.changelog_viewport;
+        self.fill_rr(vp, 8.0, self.pal.log_bg);
+        self.stroke_rr(vp, 8.0, self.pal.border, 1.0);
+
+        let clip_r = vp.inset(10.0, 8.0);
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&clip_r.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let item_stride = 102.0;
+        let card_w = (clip_r.w - 16.0).max(80.0);
+        for (idx, entry) in doc.entries.iter().enumerate() {
+            let y = clip_r.y + (idx as f32) * item_stride - self.state.changelog_scroll_y;
+            if y + item_stride < clip_r.y - 20.0 || y > clip_r.bottom() + 20.0 {
+                continue;
+            }
+            let card_r = RectF::new(clip_r.x, y, card_w, 92.0);
+            self.fill_rr(card_r, 8.0, self.pal.card);
+            self.stroke_rr(card_r, 8.0, self.pal.border, 1.0);
+
+            let (cat_bg, cat_fg) = match entry.category.as_str() {
+                "performance" => (self.pal.green_pill_bg, self.pal.green_soft),
+                "bugfix" => (self.pal.amber_pill_bg, self.pal.amber_soft),
+                _ => (self.pal.accent_pill_bg, self.pal.accent),
+            };
+            let cat_r = RectF::new(card_r.x + 10.0, card_r.y + 8.0, 92.0, 20.0);
+            self.fill_rr(cat_r, 10.0, cat_bg);
+            self.draw_text(
+                category_label(self.state.lang(), &entry.category),
+                cat_r,
+                &self.fmt.small_center,
+                cat_fg,
+            );
+
+            self.draw_text(
+                &entry.title,
+                RectF::new(
+                    cat_r.right() + 10.0,
+                    card_r.y + 7.0,
+                    (card_r.w - 122.0).max(20.0),
+                    22.0,
+                ),
+                &self.fmt.body_bold,
+                self.pal.text,
+            );
+            self.draw_text(
+                &entry.detail,
+                RectF::new(card_r.x + 12.0, card_r.y + 33.0, card_r.w - 24.0, 54.0),
+                &self.fmt.body_wrap,
+                self.pal.text_sub,
+            );
+        }
+
+        unsafe { self.rt.PopAxisAlignedClip() };
+
+        if l.changelog_scrollbar_thumb.h > 0.0 {
+            self.draw_scrollbar(
+                l.changelog_scrollbar_track,
+                l.changelog_scrollbar_thumb,
+                HitId::ChangelogScrollThumb,
+                HitId::ChangelogScrollTrack,
+                ScrollKind::Changelog,
+            );
+        }
+
+        unsafe {
+            self.rt.SetTransform(&matrix_identity());
+        }
+    }
+
+    /// Modal de confirmación automática (aparece únicamente ante acciones de riesgo / limpieza profunda).
+    fn draw_confirm_modal(&self, anim: f32) {
+        let e = ease_out_cubic(anim);
+        let l = self.layout;
+        let mut scrim = self.pal.scrim;
+        scrim.a *= e;
+        self.fill_rr(
+            RectF::new(0.0, 0.0, l.viewport_w, l.viewport_h),
+            0.0,
+            scrim,
+        );
+
+        let cm = l.confirm_modal;
+        let scale = 0.96 + 0.04 * e;
+        let slide_y = (1.0 - e) * 14.0;
+        let mat = matrix_scale_translate_around(
+            scale,
+            cm.x + cm.w * 0.5,
+            cm.y + cm.h * 0.5,
+            0.0,
+            slide_y,
+        );
+        unsafe {
+            self.rt.SetTransform(&mat);
+        }
+
+        self.fill_rr(cm, 12.0, self.pal.card);
+        self.stroke_rr(cm, 12.0, self.pal.amber, 1.3);
+
+        let body = fmt_confirm_risk_body(
+            self.state.lang(),
+            self.state.selected_task_count(),
+            self.state.profile,
+        );
+        self.draw_text(
+            self.s.confirm_risk_title,
+            RectF::new(cm.x + 22.0, cm.y + 20.0, cm.w - 44.0, 28.0),
+            &self.fmt.section,
+            self.pal.amber_soft,
+        );
+        self.draw_text(
+            &body,
+            RectF::new(cm.x + 22.0, cm.y + 58.0, cm.w - 44.0, 76.0),
+            &self.fmt.body_wrap,
+            self.pal.text_sub,
+        );
+        self.draw_button(
+            HitId::ConfirmCancel,
+            l.confirm_btn_cancel,
+            self.s.btn_cancel,
+            self.pal.amber,
+            self.pal.amber_hover,
+            self.pal.amber,
+            self.pal.white,
+            true,
+            true,
+        );
+        self.draw_button(
+            HitId::ConfirmAccept,
+            l.confirm_btn_ok,
+            self.s.confirm_accept,
+            self.pal.green,
+            self.pal.green_hover,
+            self.pal.green,
+            self.pal.white,
+            true,
+            true,
+        );
+
+        unsafe {
+            self.rt.SetTransform(&matrix_identity());
+        }
+    }
+}
