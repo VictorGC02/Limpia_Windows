@@ -2,73 +2,73 @@
 
 # 🧹 WClean *(Limpia Windows)*
 
-**Ultra-lightweight, native 64-bit Windows 11 cleanup, maintenance & hardware monitoring tool built in Rust.**
+**Herramienta ultraligera y nativa de 64 bits para Windows 11 de limpieza, mantenimiento y monitorización de hardware, creada en Rust.**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0_(Early)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
-![Platform](https://img.shields.io/badge/Windows_11-x64_Native-0078D4?style=flat-square&logo=windows11&logoColor=white)
-![Built with](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
+[![Versión](https://img.shields.io/badge/Versi%C3%B3n-v1.0.0_(Temprana)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
+![Plataforma](https://img.shields.io/badge/Windows_11-x64_Nativo-0078D4?style=flat-square&logo=windows11&logoColor=white)
+![Creado con](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
 ![Portable](https://img.shields.io/badge/Portable-~1_MB_EXE-10b981?style=flat-square)
 
-*No Electron. No WebView2. No WMI bloat. Just a single ~1 MB portable executable with hardware-accelerated visuals.*
+*Sin Electron. Sin WebView2. Sin sobrecarga de WMI. Solo un ejecutable portable de ~1 MB con gráficos acelerados por hardware.*
 
-<!-- Add a screenshot of the app here (create docs/screenshot.png and uncomment):
-<img src="docs/screenshot.png" alt="WClean main window" width="720">
+<!-- Añade aquí una captura de la app (crea docs/screenshot.png y descomenta):
+<img src="docs/screenshot.png" alt="Ventana principal de WClean" width="720">
 -->
 
 </div>
 
 > [!WARNING]
-> **Early & experimental release — expect bugs.**
-> `v1.0.0` marks the full rewrite from PowerShell to native Rust, but WClean has only been tested on limited hardware and may show UI glitches, sensor quirks, edge-case bugs or unexpected behavior on other Windows 11 setups.
+> **Versión temprana y experimental: es probable que haya errores.**
+> `v1.0.0` marca la reescritura completa de PowerShell a Rust nativo, pero WClean solo se ha probado en hardware limitado y puede presentar fallos de interfaz, rarezas en los sensores, errores en casos límite o comportamientos inesperados en otras configuraciones de Windows 11.
 >
-> - Use at your own risk, especially the **Deep** profile.
-> - Test safely first with **Simulation Mode (Dry-Run)**: press `Ctrl + Shift + D` to unlock Developer Options.
-> - Found a bug or crash? Please report it in [Issues](https://github.com/VictorGC02/WClean/issues).
+> - Úsalo bajo tu propia responsabilidad, especialmente el perfil **Profundo**.
+> - Pruébalo primero de forma segura con el **Modo simulación (Dry-Run)**: pulsa `Ctrl + Shift + D` para desbloquear las Opciones de desarrollador.
+> - ¿Has encontrado un error o un cierre inesperado? Por favor, repórtalo en [Issues](https://github.com/VictorGC02/WClean/issues).
 
-## ✨ Highlights
+## ✨ Características destacadas
 
-- **Fast & tiny:** single standalone 64-bit `.exe` (~1 MB) with instant startup and zero external dependencies.
-- **Smooth high-refresh UI:** hardware-accelerated Direct2D interface with up to **240 Hz** animations, crisp DPI scaling on 1440p/4K displays and near-0% CPU/GPU usage while idle.
-- **Native Windows 11 look:** automatically matches your Dark/Light theme, with manual override in Options.
-- **Smart multi-threading:** scales cleanup threads to the current CPU load, with instant cancellation and adaptive ETA.
-- **Live hardware & NVMe SMART:** real-time CPU, RAM, GPU and disk usage, plus direct NVMe drive health (wear, spare, temperature, data written, power-on hours) without WMI overhead.
-- **Auto-language (EN / ES):** detects your Windows display language on first launch and switches live between English and Spanish (UI, Activity Log and Changelog).
+- **Rápido y diminuto:** un único `.exe` independiente de 64 bits (~1 MB) con arranque instantáneo y cero dependencias externas.
+- **Interfaz fluida de alta frecuencia de refresco:** interfaz Direct2D acelerada por hardware con animaciones de hasta **240 Hz**, escalado DPI nítido en pantallas 1440p/4K y un uso de CPU/GPU cercano al 0 % en reposo.
+- **Aspecto nativo de Windows 11:** se adapta automáticamente a tu tema claro/oscuro, con opción de cambiarlo manualmente en Opciones.
+- **Multihilo inteligente:** ajusta los hilos de limpieza según la carga actual de la CPU, con cancelación instantánea y tiempo estimado adaptativo.
+- **Hardware en vivo y SMART NVMe:** uso en tiempo real de CPU, RAM, GPU y disco, además del estado de salud directo del NVMe (desgaste, reserva, temperatura, datos escritos, horas de uso) sin la sobrecarga de WMI.
+- **Idioma automático (EN / ES):** detecta el idioma de visualización de Windows en el primer inicio y cambia al instante entre inglés y español (interfaz, Registro de actividad y Registro de cambios).
 
-## 🗂️ Cleaning Profiles
+## 🗂️ Perfiles de limpieza
 
-| Profile | Tasks | Time | What it does |
+| Perfil | Tareas | Tiempo | Qué hace |
 | :--- | :---: | :---: | :--- |
-| 🟢 **Basic** | `2/12` | `~7s` | **Quick & safe.** Cleans user temp folders (`>12h`) and light user caches (thumbnails, icons, web/UWP temp). Zero system changes. |
-| 🔵 **Standard**<br>*Recommended* | `7/12` | `~40s` | **Everyday maintenance.** Adds Windows temp/WER/Delivery Optimization caches, Recycle Bin & DNS flush, reversible Windows Update cache cleanup, SSD `TRIM` + SMART check, NTFS & Firewall checks. |
-| 🟠 **Deep**<br>*Advanced* | `12/12` | `~10min` | **Full system overhaul** *(asks for confirmation).* Adds preventive Registry backup, `DISM` health & WinSxS cleanup, `SFC /scannow`, WMI/Winsock checks and a read-only file integrity scan. |
+| 🟢 **Básico** | `2/12` | `~7s` | **Rápido y seguro.** Limpia las carpetas temporales del usuario (`>12h`) y las cachés ligeras del usuario (miniaturas, iconos, temporales web/UWP). Cero cambios en el sistema. |
+| 🔵 **Estándar**<br>*Recomendado* | `7/12` | `~40s` | **Mantenimiento diario.** Añade las cachés temporales de Windows/WER/Optimización de entrega, vaciado de la Papelera y de la caché DNS, limpieza reversible de la caché de Windows Update, `TRIM` del SSD + comprobación SMART, y comprobaciones de NTFS y del Firewall. |
+| 🟠 **Profundo**<br>*Avanzado* | `12/12` | `~10min` | **Puesta a punto completa del sistema** *(pide confirmación).* Añade copia de seguridad preventiva del Registro, salud de `DISM` y limpieza de WinSxS, `SFC /scannow`, comprobaciones de WMI/Winsock y un análisis de integridad de archivos de solo lectura. |
 
-## 🛡️ Built-In Safety
+## 🛡️ Seguridad integrada
 
-- **Protected by default:** never deletes GPU shader caches (NVIDIA, AMD, Intel, DirectX) or crash dumps (`Minidump`, `CrashDumps`).
-- **No symlink traps:** skips symlinks and directory junctions strictly before touching any folder.
-- **Simulation Mode (Dry-Run):** press `Ctrl + Shift + D` to unlock Developer Options and preview any cleaning profile without deleting a single file.
+- **Protegido por defecto:** nunca elimina las cachés de shaders de la GPU (NVIDIA, AMD, Intel, DirectX) ni los volcados de errores (`Minidump`, `CrashDumps`).
+- **Sin trampas de enlaces simbólicos:** omite los enlaces simbólicos y las uniones de directorio de forma estricta antes de tocar cualquier carpeta.
+- **Modo simulación (Dry-Run):** pulsa `Ctrl + Shift + D` para desbloquear las Opciones de desarrollador y previsualizar cualquier perfil de limpieza sin borrar ni un solo archivo.
 
-## 📥 Download & Usage
+## 📥 Descarga y uso
 
-1. Grab the latest portable `.zip` from the [**Releases**](https://github.com/VictorGC02/WClean/releases) page.
-2. Extract `LimpiaWindows.exe` anywhere you want.
-3. Run it. It requests Administrator privileges via UAC for system caches, NVMe SMART reading and DISM/SFC.
+1. Descarga el último `.zip` portable desde la página de [**Releases**](https://github.com/VictorGC02/WClean/releases).
+2. Extrae `LimpiaWindows.exe` donde quieras.
+3. Ejecútalo. Solicita privilegios de administrador mediante UAC para las cachés del sistema, la lectura SMART del NVMe y DISM/SFC.
 
-**Shortcuts & controls**
+**Atajos y controles**
 
-| Key / Control | Action |
+| Tecla / Control | Acción |
 | :--- | :--- |
-| `Ctrl + Shift + D` | Toggle Developer Options (Simulation Mode) |
-| `⚙` | Open Theme, Language, Logs & Changelog |
-| `Esc` | Close popups |
+| `Ctrl + Shift + D` | Activar/desactivar las Opciones de desarrollador (Modo simulación) |
+| `⚙` | Abrir Tema, Idioma, Registros y Registro de cambios |
+| `Esc` | Cerrar las ventanas emergentes |
 
-## 🛠️ Build from Source
+## 🛠️ Compilar desde el código fuente
 
-**Requirements**
+**Requisitos**
 
 - Windows 11 (x64)
-- [Rust](https://rustup.rs/) with the `x86_64-pc-windows-msvc` toolchain
-- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) (C++ workload + Windows 11 SDK)
+- [Rust](https://rustup.rs/) con la cadena de herramientas `x86_64-pc-windows-msvc`
+- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) (carga de trabajo de C++ + SDK de Windows 11)
 
 ```powershell
 git clone https://github.com/VictorGC02/WClean.git
@@ -76,12 +76,12 @@ cd WClean
 cargo build --release
 ```
 
-The compiled binary will be generated at `target\release\LimpiaWindows.exe`.
+El binario compilado se generará en `target\release\LimpiaWindows.exe`.
 
-## 🚧 Known Limitations
+## 🚧 Limitaciones conocidas
 
-- **Drive Health (SMART):** direct NVMe queries may fall back to `N/A` on SATA, RAID, USB enclosures or certain storage controllers.
-- **GPU usage:** relies on Windows GPU performance counters, which can behave inconsistently on some multi-GPU (iGPU + dGPU) or driver setups.
-- **Scaling & multi-monitor:** visual edge cases may still appear on non-standard DPI scales.
+- **Salud del disco (SMART):** las consultas directas a NVMe pueden mostrar `N/A` en SATA, RAID, carcasas USB o ciertos controladores de almacenamiento.
+- **Uso de GPU:** se basa en los contadores de rendimiento de GPU de Windows, que pueden comportarse de forma inconsistente en algunas configuraciones con varias GPU (iGPU + dGPU) o con ciertos controladores.
+- **Escalado y multimonitor:** aún pueden aparecer casos límite visuales con escalas DPI no estándar.
 
-Feedback, bug reports and contributions are welcome via [GitHub Issues](https://github.com/VictorGC02/WClean/issues).
+Los comentarios, los informes de errores y las contribuciones son bienvenidos a través de [GitHub Issues](https://github.com/VictorGC02/WClean/issues).
