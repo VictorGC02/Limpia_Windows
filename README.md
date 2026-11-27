@@ -4,7 +4,7 @@
 
 **Herramienta ultraligera y nativa de 64 bits para Windows 11 de limpieza, mantenimiento y monitorización de hardware, creada en Rust.**
 
-[![Versión](https://img.shields.io/badge/Versi%C3%B3n-v1.0.0_(Temprana)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
+[![Versión](https://img.shields.io/badge/Versi%C3%B3n-v1.0.1_(Temprana)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
 ![Plataforma](https://img.shields.io/badge/Windows_11-x64_Nativo-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Creado con](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
 ![Portable](https://img.shields.io/badge/Portable-~1_MB_EXE-10b981?style=flat-square)
@@ -19,7 +19,7 @@
 
 > [!WARNING]
 > **Versión temprana y experimental: es probable que haya errores.**
-> `v1.0.0` marca la reescritura completa de PowerShell a Rust nativo, pero WClean solo se ha probado en hardware limitado y puede presentar fallos de interfaz, rarezas en los sensores, errores en casos límite o comportamientos inesperados en otras configuraciones de Windows 11.
+> `v1.0.1` marca la reescritura completa de PowerShell a Rust nativo, pero WClean solo se ha probado en hardware limitado y puede presentar fallos de interfaz, rarezas en los sensores, errores en casos límite o comportamientos inesperados en otras configuraciones de Windows 11.
 >
 > - Úsalo bajo tu propia responsabilidad, especialmente el perfil **Profundo**.
 > - Pruébalo primero de forma segura con el **Modo simulación (Dry-Run)**: pulsa `Ctrl + Shift + D` para desbloquear las Opciones de desarrollador.
