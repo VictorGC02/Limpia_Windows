@@ -4,7 +4,7 @@
 
 **Ultra-lightweight, native 64-bit Windows 11 cleanup, maintenance & hardware monitoring tool built in Rust.**
 
-[![Release](https://img.shields.io/badge/release-v1.0.1_(Early)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
+[![Pre-Release](https://img.shields.io/badge/pre--release-v1.1.3_(Early)-f59e0b?style=flat-square)](https://github.com/VictorGC02/WClean/releases)
 ![Platform](https://img.shields.io/badge/Windows_11-x64_Native-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Built with](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
 ![Portable](https://img.shields.io/badge/Portable-~1_MB_EXE-10b981?style=flat-square)
@@ -18,7 +18,7 @@
 </div>
 
 > [!WARNING]
-> **Early & experimental release — expect bugs.**
+> **Early & experimental pre-release — expect bugs.**
 > The `v1.0.x` series marks the full rewrite from PowerShell to native Rust, but WClean has only been tested on limited hardware and may show UI glitches, sensor quirks, edge-case bugs or unexpected behavior on other Windows 11 setups.
 >
 > - Use at your own risk, especially the **Deep** profile.
