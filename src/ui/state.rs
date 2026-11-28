@@ -531,6 +531,7 @@ pub struct AppState {
 
     // Animaciones independientes de los botones actualizar (↻)
     pub refresh_busy: bool,
+    pub pending_manual_refresh: bool,
     pub refresh_spin_phase: f32,
     pub refresh_min_spin: f32,
     pub ssd_busy: bool,
@@ -587,6 +588,7 @@ pub struct AppState {
     pub hw_rx: Option<Receiver<HwProbeResult>>,
     pub telemetry_rx: Option<Receiver<LiveTelemetry>>,
     pub telemetry_trigger: Option<Arc<AtomicBool>>,
+    pub telemetry_reinit_counters: Option<Arc<AtomicBool>>,
     pub telemetry_reload_pawnio: Option<Arc<AtomicBool>>,
     pub telemetry_sim_no_pawnio: Option<Arc<AtomicBool>>,
     pub telemetry_stop: Option<Arc<AtomicBool>>,
@@ -705,6 +707,7 @@ impl AppState {
             gpu_temp_spring: SpringValue::new(0.0),
             ssd_temp_spring: SpringValue::new(ssd_temp_initial),
             refresh_busy: false,
+            pending_manual_refresh: false,
             refresh_spin_phase: 0.0,
             refresh_min_spin: 0.0,
             ssd_busy: false,
@@ -753,6 +756,7 @@ impl AppState {
             hw_rx: None,
             telemetry_rx: None,
             telemetry_trigger: None,
+            telemetry_reinit_counters: None,
             telemetry_reload_pawnio: None,
             telemetry_sim_no_pawnio: None,
             telemetry_stop: None,
@@ -1059,6 +1063,27 @@ impl AppState {
         {
             self.active_flyout = None;
         }
+    }
+
+    /// Restaura de forma integral los estados visuales residuales (barra 100 %, pastilla de actividad,
+    /// duración derecha, prueba de error) al lanzar un refresco manual (`↻`) tras una limpieza.
+    pub fn reset_post_run_visuals_for_refresh(&mut self) {
+        if self.is_running() {
+            return;
+        }
+        let s = tr(self.resolved_lang);
+        self.dev_error_test = false;
+        self.run_state = RunVisualState::Idle;
+        self.progress_target = 0.0;
+        self.progress_display = 0.0;
+        self.eta_text.clear();
+        self.activity_text = s.activity_idle.to_string();
+        self.status_text = s.status_refreshing.to_string();
+        self.status_right_text = if self.simulation_mode {
+            s.status_sim_tag.to_string()
+        } else {
+            String::new()
+        };
     }
 
     pub fn is_running(&self) -> bool {
@@ -1633,5 +1658,49 @@ mod tests {
         assert_eq!(s.value, 0.0);
         assert_eq!(s.velocity, 0.0);
         assert!(s.is_settled(0.0, 0.06, 0.35));
+    }
+
+    #[test]
+    fn refresh_resets_post_deep_visual_state_and_recomputes_health() {
+        let mut metrics = SystemMetrics {
+            ssd_health_pct: 99,
+            system_drive_free_pct: 45,
+            corrupt_files_count: 10,
+            ..SystemMetrics::default()
+        };
+        let mut state = AppState::new(1.0);
+        state.resolved_lang = Language::Es;
+        state.metrics = metrics.clone();
+
+        // Simular estado residual tras finalizar una limpieza Profundo (12/12)
+        state.run_state = RunVisualState::Completed;
+        state.progress_target = 100.0;
+        state.progress_display = 100.0;
+        state.eta_text = "Completado".to_string();
+        state.activity_text = "Completado (12:32)".to_string();
+        state.status_right_text = "12:32".to_string();
+        state.dev_error_test = true;
+        state.refresh_health_evaluation();
+        assert_eq!(state.health_state, SystemHealthState::NoOptimo);
+
+        // Al pulsar ↻: limpia todos los estados visuales residuales de la limpieza previa
+        state.reset_post_run_visuals_for_refresh();
+        assert_eq!(state.run_state, RunVisualState::Idle);
+        assert_eq!(state.progress_target, 0.0);
+        assert_eq!(state.progress_display, 0.0);
+        assert!(state.eta_text.is_empty());
+        assert_eq!(state.activity_text, tr(Language::Es).activity_idle);
+        assert!(state.status_right_text.is_empty());
+        assert!(!state.dev_error_test);
+        assert_eq!(state.status_text, tr(Language::Es).status_refreshing);
+
+        // Cuando llegan las métricas saneadas (0 dañados), recalcula salud a Óptimo y cierra flyout si estaba abierto
+        state.active_flyout = Some(ActionFlyoutKind::Health);
+        metrics.corrupt_files_count = 0;
+        state.metrics = metrics;
+        state.refresh_health_evaluation();
+        assert_eq!(state.health_state, SystemHealthState::Optimo);
+        assert_eq!(state.health_score, 100);
+        assert!(state.active_flyout.is_none());
     }
 }

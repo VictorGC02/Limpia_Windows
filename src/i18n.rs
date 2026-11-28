@@ -250,6 +250,11 @@ pub enum LogMessage {
         profile: Profile,
         simulation: bool,
     },
+    MaintenanceStartCustom {
+        version: &'static str,
+        profile_label: String,
+        simulation: bool,
+    },
     GeneralOptStart {
         version: &'static str,
         simulation: bool,
@@ -371,6 +376,7 @@ pub enum LogMessage {
     // T07: Respaldo preventivo Registro
     T07Sim,
     T07Ok,
+    T07AlreadyUpToDate,
     T07WarnCode {
         code: i32,
     },
@@ -485,6 +491,19 @@ impl LogMessage {
                 } else {
                     let sim = if *simulation { " (modo simulado)" } else { "" };
                     format!("Iniciando Limpia Windows {version} | Perfil: {p}{sim}")
+                }
+            }
+            LogMessage::MaintenanceStartCustom {
+                version,
+                profile_label,
+                simulation,
+            } => {
+                if en {
+                    let sim = if *simulation { " (simulation mode)" } else { "" };
+                    format!("Starting Limpia Windows {version} | Profile: {profile_label}{sim}")
+                } else {
+                    let sim = if *simulation { " (modo simulado)" } else { "" };
+                    format!("Iniciando Limpia Windows {version} | Perfil: {profile_label}{sim}")
                 }
             }
             LogMessage::GeneralOptStart {
@@ -754,6 +773,13 @@ impl LogMessage {
                     "Preventive Registry backup verified.".to_string()
                 } else {
                     "Copia de seguridad preventiva del Registro verificada.".to_string()
+                }
+            }
+            LogMessage::T07AlreadyUpToDate => {
+                if en {
+                    "Registry backup already up to date (no changes since last backup).".to_string()
+                } else {
+                    "Respaldo del Registro ya actualizado (sin cambios respecto al último backup).".to_string()
                 }
             }
             LogMessage::T07WarnCode { code } => {
@@ -1692,33 +1718,48 @@ pub fn category_label(lang: Language, cat: &str) -> &'static str {
     }
 }
 
+pub fn fmt_custom_profile_label(lang: Language, selected: usize, total: usize) -> String {
+    match lang {
+        Language::Es => format!("Personalizado ({selected}/{total})"),
+        Language::En => format!("Custom ({selected}/{total})"),
+    }
+}
+
 pub fn corrupt_reason_label(lang: Language, reason: CorruptReason) -> &'static str {
     match (lang, reason) {
-        (Language::Es, CorruptReason::Inaccessible) => "Inaccesible",
-        (Language::Es, CorruptReason::EmptyFile) => "Archivo vacío (0 bytes)",
-        (Language::Es, CorruptReason::Unreadable) => "No legible",
+        (Language::Es, CorruptReason::IoReadError) => "Error real de lectura I/O",
+        (Language::Es, CorruptReason::EmptyBinaryFile) => "Truncado a 0 bytes",
+        (Language::Es, CorruptReason::AllZeroBytes) => "Relleno íntegro de bytes nulos (0x00)",
         (Language::Es, CorruptReason::TruncatedHeader) => "Cabecera truncada",
-        (Language::Es, CorruptReason::InvalidJpegHeader) => "Cabecera JPEG inválida",
-        (Language::Es, CorruptReason::CorruptPngSignature) => "Firma PNG corrupta",
         (Language::Es, CorruptReason::InvalidPdfHeader) => "Cabecera PDF inválida",
+        (Language::Es, CorruptReason::TruncatedPdfEof) => "PDF truncado (sin %%EOF)",
         (Language::Es, CorruptReason::InvalidZipOfficeHeader) => "Cabecera ZIP/Office inválida",
-        (Language::Es, CorruptReason::InvalidJsonUtf8) => "UTF-8 inválido en JSON",
-        (Language::Es, CorruptReason::MalformedJson) => "JSON mal formado",
-        (Language::Es, CorruptReason::InvalidXmlUtf8) => "UTF-8 inválido en XML",
-        (Language::Es, CorruptReason::TruncatedXml) => "Estructura XML truncada",
+        (Language::Es, CorruptReason::TruncatedZipEocd) => "ZIP/Office truncado (sin EOCD)",
+        (Language::Es, CorruptReason::CorruptPngSignature) => "Firma PNG corrupta",
+        (Language::Es, CorruptReason::TruncatedPngIend) => "PNG truncado (sin IEND)",
+        (Language::Es, CorruptReason::InvalidJpegHeader) => "Cabecera JPEG inválida",
+        (Language::Es, CorruptReason::TruncatedJpegEoi) => "JPEG truncado (sin FF D9)",
+        (Language::Es, CorruptReason::InvalidImageHeader) => "Cabecera de imagen inválida",
+        (Language::Es, CorruptReason::InvalidArchiveHeader) => "Cabecera de archivo comprimido inválida",
+        (Language::Es, CorruptReason::InvalidMediaHeader) => "Cabecera multimedia inválida",
+        (Language::Es, CorruptReason::InvalidSqliteHeader) => "Cabecera SQLite inválida",
 
-        (Language::En, CorruptReason::Inaccessible) => "Inaccessible",
-        (Language::En, CorruptReason::EmptyFile) => "Empty file (0 bytes)",
-        (Language::En, CorruptReason::Unreadable) => "Unreadable",
+        (Language::En, CorruptReason::IoReadError) => "OS I/O read error",
+        (Language::En, CorruptReason::EmptyBinaryFile) => "Truncated to 0 bytes",
+        (Language::En, CorruptReason::AllZeroBytes) => "Filled entirely with zero bytes (0x00)",
         (Language::En, CorruptReason::TruncatedHeader) => "Truncated header",
-        (Language::En, CorruptReason::InvalidJpegHeader) => "Invalid JPEG header",
-        (Language::En, CorruptReason::CorruptPngSignature) => "Corrupt PNG signature",
         (Language::En, CorruptReason::InvalidPdfHeader) => "Invalid PDF header",
+        (Language::En, CorruptReason::TruncatedPdfEof) => "Truncated PDF (missing %%EOF)",
         (Language::En, CorruptReason::InvalidZipOfficeHeader) => "Invalid ZIP/Office header",
-        (Language::En, CorruptReason::InvalidJsonUtf8) => "Invalid UTF-8 in JSON",
-        (Language::En, CorruptReason::MalformedJson) => "Malformed JSON",
-        (Language::En, CorruptReason::InvalidXmlUtf8) => "Invalid UTF-8 in XML",
-        (Language::En, CorruptReason::TruncatedXml) => "Truncated XML structure",
+        (Language::En, CorruptReason::TruncatedZipEocd) => "Truncated ZIP/Office (missing EOCD)",
+        (Language::En, CorruptReason::CorruptPngSignature) => "Corrupt PNG signature",
+        (Language::En, CorruptReason::TruncatedPngIend) => "Truncated PNG (missing IEND)",
+        (Language::En, CorruptReason::InvalidJpegHeader) => "Invalid JPEG header",
+        (Language::En, CorruptReason::TruncatedJpegEoi) => "Truncated JPEG (missing FF D9)",
+        (Language::En, CorruptReason::InvalidImageHeader) => "Invalid image header",
+        (Language::En, CorruptReason::InvalidArchiveHeader) => "Invalid archive header",
+        (Language::En, CorruptReason::InvalidMediaHeader) => "Invalid media header",
+        (Language::En, CorruptReason::InvalidSqliteHeader) => "Invalid SQLite header",
     }
 }
 

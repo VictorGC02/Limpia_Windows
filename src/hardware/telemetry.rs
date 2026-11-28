@@ -578,7 +578,9 @@ pub struct TelemetrySampler {
     prev_disk_rw_time: i64,
     prev_disk_query_time: i64,
     has_disk_prev: bool,
+    gpu_luid: Option<(i32, u32)>,
     gpu_pdh: Option<GpuPdhMonitor>,
+    pdh_fail_streak: u8,
     gpu_vram_gb: f64,
     gpu_short_name: String,
     gpu_thermal: GpuThermalReader,
@@ -612,7 +614,9 @@ impl TelemetrySampler {
             prev_disk_rw_time: 0,
             prev_disk_query_time: 0,
             has_disk_prev: false,
+            gpu_luid,
             gpu_pdh,
+            pdh_fail_streak: 0,
             gpu_vram_gb,
             gpu_short_name,
             gpu_thermal,
@@ -630,6 +634,15 @@ impl TelemetrySampler {
         self.pawnio.rediscover_ram_sensors();
     }
 
+    /// Reabre los contadores PDH de GPU y el handle IOCTL de disco (imprescindible tras `lodctr /r` en T11 o al pulsar `↻`).
+    pub fn reinit_counters(&mut self) {
+        self.gpu_pdh = GpuPdhMonitor::open(self.gpu_luid);
+        self.pdh_fail_streak = 0;
+        self.disk_handle = DiskPerfHandle::open();
+        self.has_disk_prev = false;
+        self.pawnio.rediscover_ram_sensors();
+    }
+
     pub fn sample(&mut self) -> LiveTelemetry {
         let cpu_pct = self.sample_cpu_pct();
         if let Some(c) = cpu_pct {
@@ -641,7 +654,20 @@ impl TelemetrySampler {
         }
         let (ram_used_gb, ram_total_gb, ram_pct) = sample_memory();
         let disk_active_pct = self.sample_disk_active_pct();
-        let gpu_usage_pct = self.gpu_pdh.as_mut().and_then(GpuPdhMonitor::sample_pct);
+        let gpu_usage_pct = match self.gpu_pdh.as_mut().and_then(GpuPdhMonitor::sample_pct) {
+            Some(v) => {
+                self.pdh_fail_streak = 0;
+                Some(v)
+            }
+            None => {
+                self.pdh_fail_streak = self.pdh_fail_streak.saturating_add(1);
+                if self.pdh_fail_streak >= 2 {
+                    self.gpu_pdh = GpuPdhMonitor::open(self.gpu_luid);
+                    self.pdh_fail_streak = 0;
+                }
+                None
+            }
+        };
         let gpu_th = self.gpu_thermal.sample();
         let pawn = self.pawnio.sample();
 
@@ -1490,6 +1516,50 @@ pub fn collect_system_specs_localized(
         firewall_service_ok,
         volumes,
         system_drive_free_pct,
+    }
+}
+
+/// Actualiza en vivo el sufijo `| Temp: ...` de `cpu_line`, `gpu_line` y `ram_mobo_line`
+/// para que el panel «Especificaciones del sistema» nunca muestre temperaturas desfasadas.
+pub fn refresh_specs_thermal_lines(
+    specs: &mut SystemSpecs,
+    thermal: &SpecsThermalContext,
+    lang: Language,
+) {
+    let nd = tr(lang).nd;
+    replace_thermal_suffix(
+        &mut specs.cpu_line,
+        thermal.cpu_temp_c,
+        thermal.cpu_temp_source.as_deref(),
+        &[],
+        nd,
+    );
+    replace_thermal_suffix(
+        &mut specs.gpu_line,
+        thermal.gpu_temp_c,
+        thermal.gpu_temp_source.as_deref(),
+        &[],
+        nd,
+    );
+    replace_thermal_suffix(
+        &mut specs.ram_mobo_line,
+        thermal.ram_temp_avg_c,
+        thermal.ram_temp_source.as_deref(),
+        &thermal.ram_dimms_temp_c,
+        nd,
+    );
+}
+
+fn replace_thermal_suffix(
+    line: &mut String,
+    temp_c: Option<i32>,
+    source: Option<&str>,
+    dimms: &[i32],
+    nd_label: &str,
+) {
+    if let Some(idx) = line.find(" | Temp:") {
+        line.truncate(idx);
+        append_thermal_suffix(line, temp_c, source, dimms, nd_label);
     }
 }
 

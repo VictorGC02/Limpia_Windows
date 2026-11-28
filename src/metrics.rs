@@ -22,6 +22,9 @@ use crate::i18n::{
 use crate::APP_VERSION;
 
 pub const METRICS_SCHEMA_VERSION: u32 = 2;
+pub const INTEGRITY_SCANNER_VERSION: u32 = 2;
+pub const MAX_PERSISTED_CORRUPT_PATHS: usize = 25;
+pub const MAX_REG_BACKUPS_KEEP: usize = 3;
 pub const MIN_STORED_STAGE_SEC: f64 = 0.05;
 pub const MAX_ETA_RECENT_RUNS: usize = 10;
 
@@ -57,6 +60,8 @@ pub struct AppSettings {
     pub language: LanguagePreference,
     pub notify_on_complete: bool,
     pub pawnio_prompt_dismissed: bool,
+    /// Exclusiones adicionales opcionales para el escáner personal T12 (nombre de carpeta o subruta).
+    pub integrity_exclude_dirs: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -66,6 +71,7 @@ impl Default for AppSettings {
             language: LanguagePreference::Auto,
             notify_on_complete: true,
             pawnio_prompt_dismissed: false,
+            integrity_exclude_dirs: Vec::new(),
         }
     }
 }
@@ -279,6 +285,14 @@ pub struct RebootDiagnostics {
     pub informational_pending_file_renames_count: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersistedCorruptFile {
+    pub path: String,
+    pub reason_code: String,
+    pub reason_detail: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StabilityDiagnostics {
@@ -294,6 +308,8 @@ pub struct StabilityDiagnostics {
     pub firewall_service_ok: Option<bool>,
     pub last_run_real_errors: i32,
     pub last_run_operational_warnings: Vec<OperationalWarningRecord>,
+    pub integrity_scanner_version: u32,
+    pub corrupt_file_paths: Vec<PersistedCorruptFile>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -314,6 +330,10 @@ pub struct EtaRunRecord {
     pub actual_sec: f64,
     pub abs_error_sec: f64,
     pub rel_error_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tasks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_profile_tasks: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -466,6 +486,7 @@ pub struct SystemMetrics {
     pub thermal: ThermalSnapshot,
     pub hardware_snapshot: HardwareSnapshot,
     pub reboot_diagnostics: RebootDiagnostics,
+    #[serde(default)]
     pub stability_diagnostics: StabilityDiagnostics,
     pub eta_metrics: EtaCalibrationMetrics,
 }
@@ -501,7 +522,10 @@ impl Default for SystemMetrics {
             thermal: ThermalSnapshot::default(),
             hardware_snapshot: HardwareSnapshot::default(),
             reboot_diagnostics: RebootDiagnostics::default(),
-            stability_diagnostics: StabilityDiagnostics::default(),
+            stability_diagnostics: StabilityDiagnostics {
+                integrity_scanner_version: INTEGRITY_SCANNER_VERSION,
+                ..StabilityDiagnostics::default()
+            },
             eta_metrics: EtaCalibrationMetrics::default(),
         }
     }
@@ -832,6 +856,35 @@ pub fn evaluate_system_health(metrics: &SystemMetrics, lang: Language) -> Health
     }
     if metrics.corrupt_files_count > 0 {
         let pen = (metrics.corrupt_files_count * 8).clamp(20, 36);
+        let trace = if metrics.stability_diagnostics.corrupt_file_paths.is_empty() {
+            format!("corrupt_files={}", metrics.corrupt_files_count)
+        } else {
+            let preview: Vec<String> = metrics
+                .stability_diagnostics
+                .corrupt_file_paths
+                .iter()
+                .take(3)
+                .map(|entry| {
+                    let fname = Path::new(&entry.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| entry.path.clone());
+                    let detail = crate::core::cleaner::CorruptReason::from_code(&entry.reason_code)
+                        .map(|r| crate::i18n::corrupt_reason_label(lang, r).to_string())
+                        .unwrap_or_else(|| entry.reason_detail.clone());
+                    format!("{fname} — {detail}")
+                })
+                .collect();
+            let extra = (metrics.corrupt_files_count as usize).saturating_sub(preview.len());
+            if extra > 0 {
+                format!(
+                    "{} (+{extra})",
+                    preview.join(" · ")
+                )
+            } else {
+                preview.join(" · ")
+            }
+        };
         push_finding(
             "CORRUPT_FILES",
             HealthRuleSeverity::Suboptimal,
@@ -839,7 +892,7 @@ pub fn evaluate_system_health(metrics: &SystemMetrics, lang: Language) -> Health
             pen,
             metrics.corrupt_files_count.to_string(),
             "> 0".to_string(),
-            format!("corrupt_files={}", metrics.corrupt_files_count),
+            trace,
             health_reason_corrupt_files(lang, metrics.corrupt_files_count),
         );
     }
@@ -1103,7 +1156,45 @@ fn migrate_loaded_metrics(mut parsed: SystemMetrics) -> SystemMetrics {
         parsed.schema_version = METRICS_SCHEMA_VERSION;
     }
 
+    // 5. Migración v1.1.4: descartar conteos de corruptos heredados del escáner v1 (falsos positivos UTF-16/JSONC/NDJSON)
+    if parsed.stability_diagnostics.integrity_scanner_version < INTEGRITY_SCANNER_VERSION {
+        parsed.corrupt_files_count = 0;
+        parsed.stability_diagnostics.corrupt_file_paths.clear();
+        parsed.stability_diagnostics.integrity_scanner_version = INTEGRITY_SCANNER_VERSION;
+    }
+
     parsed
+}
+
+/// Revalida las rutas persistidas en `stabilityDiagnostics.corruptFilePaths` usando el detector v2.
+/// Si alguna dejó de existir o ya no resulta corrupta, actualiza `corruptFilesCount` al instante.
+pub fn revalidate_persisted_corrupt_files(metrics: &mut SystemMetrics, lang: Language) -> bool {
+    if metrics.stability_diagnostics.integrity_scanner_version < INTEGRITY_SCANNER_VERSION {
+        metrics.corrupt_files_count = 0;
+        metrics.stability_diagnostics.corrupt_file_paths.clear();
+        metrics.stability_diagnostics.integrity_scanner_version = INTEGRITY_SCANNER_VERSION;
+        return true;
+    }
+    if metrics.stability_diagnostics.corrupt_file_paths.is_empty() {
+        return false;
+    }
+    let prev_count = metrics.corrupt_files_count;
+    let prev_len = metrics.stability_diagnostics.corrupt_file_paths.len();
+    let mut still_corrupt = Vec::new();
+    for entry in &metrics.stability_diagnostics.corrupt_file_paths {
+        let p = Path::new(&entry.path);
+        if let Some(reason) = crate::core::cleaner::revalidate_file_integrity(p) {
+            still_corrupt.push(PersistedCorruptFile {
+                path: entry.path.clone(),
+                reason_code: reason.as_code().to_string(),
+                reason_detail: crate::i18n::corrupt_reason_label(lang, reason).to_string(),
+            });
+        }
+    }
+    let new_count = still_corrupt.len() as i32;
+    metrics.stability_diagnostics.corrupt_file_paths = still_corrupt;
+    metrics.corrupt_files_count = new_count;
+    new_count != prev_count || metrics.stability_diagnostics.corrupt_file_paths.len() != prev_len
 }
 
 pub fn load_metrics(path: &Path, lang: Language) -> SystemMetrics {
@@ -1194,6 +1285,70 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn is_reg_backup_filename(name_lower: &str) -> bool {
+    (name_lower.starts_with("backup_reg_") || name_lower.starts_with("backup_firewallpolicy_"))
+        && name_lower.ends_with(".reg")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegBackupOutcome {
+    SavedNew { rotated_old: usize },
+    UnchangedDuplicate,
+}
+
+/// Compara el archivo `.reg` recién exportado (`candidate_tmp`) contra el último backup `.reg`
+/// en `logs_dir` byte a byte. Si es idéntico, elimina el temporal sin crear duplicados; si cambió,
+/// lo promueve a `final_path` y rota conservando como máximo `max_keep` (3) backups `.reg`.
+pub fn deduplicate_and_rotate_reg_backup(
+    logs_dir: &Path,
+    candidate_tmp: &Path,
+    final_path: &Path,
+    max_keep: usize,
+) -> std::io::Result<RegBackupOutcome> {
+    let new_bytes = fs::read(candidate_tmp)?;
+    let mut existing: Vec<(PathBuf, SystemTime)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(logs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p == candidate_tmp {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_reg_backup_filename(&name.to_ascii_lowercase()) {
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                existing.push((p, mtime));
+            }
+        }
+    }
+    existing.sort_by_key(|(_, mt)| std::cmp::Reverse(*mt));
+
+    if let Some((latest_path, _)) = existing.first() {
+        if let Ok(latest_bytes) = fs::read(latest_path) {
+            if latest_bytes == new_bytes {
+                let _ = fs::remove_file(candidate_tmp);
+                return Ok(RegBackupOutcome::UnchangedDuplicate);
+            }
+        }
+    }
+
+    fs::rename(candidate_tmp, final_path)?;
+
+    let keep_prev = max_keep.saturating_sub(1);
+    let mut rotated_old = 0usize;
+    for (old_path, _) in existing.into_iter().skip(keep_prev) {
+        if fs::remove_file(&old_path).is_ok() {
+            rotated_old += 1;
+        }
+    }
+    Ok(RegBackupOutcome::SavedNew { rotated_old })
+}
+
 fn is_protected_core_file(name_lower: &str) -> bool {
     matches!(
         name_lower,
@@ -1263,7 +1418,7 @@ pub fn smart_purge_artifacts(logs_dir: &Path) -> std::io::Result<PurgeReport> {
         };
         if fe.name_lower.starts_with("informe_") && fe.name_lower.ends_with(".log") {
             reports.push(fe);
-        } else if fe.name_lower.starts_with("backup_reg_") && fe.name_lower.ends_with(".reg") {
+        } else if is_reg_backup_filename(&fe.name_lower) {
             reg_backups.push(fe);
         } else if fe.name_lower.starts_with("diagnostico_dev_")
             && fe.name_lower.ends_with(".json")
@@ -1344,7 +1499,7 @@ pub fn smart_purge_artifacts(logs_dir: &Path) -> std::io::Result<PurgeReport> {
             }
             continue;
         }
-        if kept_reg < 2 {
+        if kept_reg < MAX_REG_BACKUPS_KEEP {
             kept_reg += 1;
             rep.kept_relevant += 1;
         } else if fs::remove_file(&f.path).is_ok() {
@@ -1800,6 +1955,8 @@ mod tests {
         loaded.eta_metrics.record_run(EtaRunRecord {
             timestamp: "2026-11-28T12:30:00".to_string(),
             profile: "Estándar".to_string(),
+            selected_tasks: Some(7),
+            total_profile_tasks: Some(12),
             eta_initial_sec: 16.5,
             actual_sec: 14.8,
             abs_error_sec: 1.7,
@@ -1923,6 +2080,168 @@ mod tests {
         assert!(!dir.join("stale.tmp").exists());
         assert!(!dir.join("Informe_20261101_000000.log").exists());
         assert!(dir.join("Informe_20261121_100000.log").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v113_stale_corrupt_count_and_revalidates_paths_and_flyout_traceability() {
+        let dir = std::env::temp_dir().join("limpia_win_test_v114_corrupt_migrate");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("system_metrics.json");
+
+        // 1a. JSON v1.1.3 sin bloque stabilityDiagnostics pero con corruptFilesCount: 10
+        let v113_json = r#"{
+            "schemaVersion": 2,
+            "appVersion": "1.1.3",
+            "ssdHealthPct": 99,
+            "systemDriveFreePct": 45,
+            "corruptFilesCount": 10,
+            "evaluatedScore": 54,
+            "evaluatedState": "No Óptimo"
+        }"#;
+        fs::write(&file, v113_json).unwrap();
+
+        let loaded_minimal = load_metrics(&file, Language::Es);
+        assert_eq!(loaded_minimal.corrupt_files_count, 0);
+        assert_eq!(
+            loaded_minimal.stability_diagnostics.integrity_scanner_version,
+            INTEGRITY_SCANNER_VERSION
+        );
+
+        // 1b. JSON real de v1.1.3 CON stabilityDiagnostics pero sin integrityScannerVersion
+        let v113_real_json = r#"{
+            "schemaVersion": 2,
+            "appVersion": "1.1.3",
+            "ssdHealthPct": 99,
+            "systemDriveFreePct": 45,
+            "corruptFilesCount": 10,
+            "evaluatedScore": 54,
+            "evaluatedState": "No Óptimo",
+            "stabilityDiagnostics": {
+                "minidumpsTotal": 0,
+                "dirtyNtfsVolumes": []
+            }
+        }"#;
+        fs::write(&file, v113_real_json).unwrap();
+
+        let mut loaded = load_metrics(&file, Language::Es);
+        assert_eq!(loaded.corrupt_files_count, 0);
+        assert_eq!(
+            loaded.stability_diagnostics.integrity_scanner_version,
+            INTEGRITY_SCANNER_VERSION
+        );
+        assert_eq!(loaded.evaluated_state, "Óptimo");
+        assert_eq!(loaded.evaluated_score, 100);
+
+        // 2. Registrar un PDF realmente corrupto en disco -> trazabilidad muestra nombre + causa y persiste al revalidar
+        let bad_pdf = dir.join("contrato_danado.pdf");
+        fs::write(&bad_pdf, b"%PDF-1.7\n1 0 obj\n<<>>\n").unwrap();
+        loaded.corrupt_files_count = 1;
+        loaded.stability_diagnostics.corrupt_file_paths = vec![PersistedCorruptFile {
+            path: bad_pdf.to_string_lossy().to_string(),
+            reason_code: crate::core::cleaner::CorruptReason::TruncatedPdfEof
+                .as_code()
+                .to_string(),
+            reason_detail: crate::i18n::corrupt_reason_label(
+                Language::Es,
+                crate::core::cleaner::CorruptReason::TruncatedPdfEof,
+            )
+            .to_string(),
+        }];
+
+        let changed_still_bad = revalidate_persisted_corrupt_files(&mut loaded, Language::Es);
+        assert!(!changed_still_bad);
+        assert_eq!(loaded.corrupt_files_count, 1);
+
+        let a_bad = evaluate_system_health(&loaded, Language::Es);
+        assert_eq!(a_bad.state, SystemHealthState::NoOptimo);
+        let cf_finding = a_bad
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "CORRUPT_FILES")
+            .expect("Expected CORRUPT_FILES finding");
+        assert!(
+            cf_finding.traceability.contains("contrato_danado.pdf"),
+            "Traceability must show affected filename, got: {}",
+            cf_finding.traceability
+        );
+        assert!(
+            cf_finding.traceability.contains("%%EOF"),
+            "Traceability must include structural reason, got: {}",
+            cf_finding.traceability
+        );
+
+        // 3. Al reparar o eliminar el archivo y revalidar (botón ↻), limpia la alerta y vuelve a Óptimo
+        fs::write(&bad_pdf, b"%PDF-1.7\n1 0 obj\n<<>>\n%%EOF\n").unwrap();
+        let changed_fixed = revalidate_persisted_corrupt_files(&mut loaded, Language::Es);
+        assert!(changed_fixed);
+        assert_eq!(loaded.corrupt_files_count, 0);
+        assert!(loaded.stability_diagnostics.corrupt_file_paths.is_empty());
+        assert_eq!(loaded.evaluated_state, "Óptimo");
+        assert_eq!(loaded.evaluated_score, 100);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reg_backup_deduplication_and_rotation_keeps_max_three_distinct() {
+        let dir = std::env::temp_dir().join("limpia_win_test_reg_dedup_v114");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Respaldo 1 -> guardado
+        let tmp1 = dir.join("Backup_Reg_20261128_100001.reg.tmp");
+        let fin1 = dir.join("Backup_Reg_20261128_100001.reg");
+        fs::write(&tmp1, b"REG_V1").unwrap();
+        assert_eq!(
+            deduplicate_and_rotate_reg_backup(&dir, &tmp1, &fin1, MAX_REG_BACKUPS_KEEP).unwrap(),
+            RegBackupOutcome::SavedNew { rotated_old: 0 }
+        );
+        assert!(fin1.exists() && !tmp1.exists());
+
+        // Respaldo 2 idéntico al 1 -> descartado sin duplicar
+        std::thread::sleep(Duration::from_millis(15));
+        let tmp2 = dir.join("Backup_Reg_20261128_100002.reg.tmp");
+        let fin2 = dir.join("Backup_Reg_20261128_100002.reg");
+        fs::write(&tmp2, b"REG_V1").unwrap();
+        assert_eq!(
+            deduplicate_and_rotate_reg_backup(&dir, &tmp2, &fin2, MAX_REG_BACKUPS_KEEP).unwrap(),
+            RegBackupOutcome::UnchangedDuplicate
+        );
+        assert!(!fin2.exists() && !tmp2.exists());
+
+        // Respaldos 3, 4 y 5 con contenido distinto -> conserva exactamente los 3 más recientes
+        for (idx, payload, expected_rotated) in [
+            (3, b"REG_V2", 0usize),
+            (4, b"REG_V3", 0usize),
+            (5, b"REG_V4", 1usize),
+        ] {
+            std::thread::sleep(Duration::from_millis(15));
+            let tmp = dir.join(format!("Backup_Reg_20261128_10000{idx}.reg.tmp"));
+            let fin = dir.join(format!("Backup_Reg_20261128_10000{idx}.reg"));
+            fs::write(&tmp, payload).unwrap();
+            assert_eq!(
+                deduplicate_and_rotate_reg_backup(&dir, &tmp, &fin, MAX_REG_BACKUPS_KEEP).unwrap(),
+                RegBackupOutcome::SavedNew {
+                    rotated_old: expected_rotated
+                }
+            );
+        }
+
+        let remaining: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".reg"))
+            .collect();
+        assert_eq!(
+            remaining.len(),
+            3,
+            "Must keep max 3 .reg backups, found: {remaining:?}"
+        );
+        assert!(!fin1.exists(), "Oldest .reg backup should have been rotated out");
 
         let _ = fs::remove_dir_all(&dir);
     }

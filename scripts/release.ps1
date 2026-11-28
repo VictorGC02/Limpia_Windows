@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$CleanTarget,
     [switch]$SkipChecks
@@ -101,9 +101,9 @@ try {
     Write-Host "[5/6] Empaquetando ZIP portable $packageName.zip (preservando carpeta raíz)..." -ForegroundColor Yellow
     $zipName = "$packageName.zip"
     $zipPath = Join-Path $repoRoot $zipName
-    if (Test-Path -LiteralPath $zipPath) {
-        Remove-Item -LiteralPath $zipPath -Force
-    }
+    # Eliminar automáticamente cualquier paquete .zip de versiones anteriores (y previa compilación)
+    Get-ChildItem -LiteralPath $repoRoot -File -Filter 'LimpiaWindows-v*.zip' |
+        Remove-Item -Force
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory(

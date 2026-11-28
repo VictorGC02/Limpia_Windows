@@ -475,7 +475,8 @@ pub fn format_status_right_running(elapsed: &str) -> String {
 
 /// Formatea duración compacta para el resumen `ETA estimado vs real` en la cabecera de informes `.log`.
 pub fn format_eta_vs_actual_line(lang: Language, initial_eta_sec: f64, actual_sec: f64) -> String {
-    let delta = actual_sec - initial_eta_sec;
+    let raw_delta = actual_sec - initial_eta_sec;
+    let delta = if raw_delta.abs() < 0.05 { 0.0 } else { raw_delta };
     let sign = if delta >= 0.0 { "+" } else { "" };
     match lang {
         Language::Es => format!(
@@ -636,5 +637,20 @@ mod tests {
             deep_s > std_s * 8.0,
             "Deep ETA should reflect DISM/WinSxS/SFC, got {deep_s}s"
         );
+    }
+
+    #[test]
+    fn eta_vs_actual_normalizes_negative_zero_delta() {
+        let es = format_eta_vs_actual_line(Language::Es, 0.55, 0.52);
+        assert!(es.contains("+0.0s"), "Expected +0.0s in ES line, got: {es}");
+        assert!(!es.contains("-0.0s"), "Must never emit -0.0s in ES line, got: {es}");
+
+        let en = format_eta_vs_actual_line(Language::En, 0.55, 0.52);
+        assert!(en.contains("+0.0s"), "Expected +0.0s in EN line, got: {en}");
+        assert!(!en.contains("-0.0s"), "Must never emit -0.0s in EN line, got: {en}");
+
+        // Desviación realmente negativa (> 0.05s) conserva signo negativo
+        let neg = format_eta_vs_actual_line(Language::Es, 2.0, 1.4);
+        assert!(neg.contains("-0.6s"), "Expected -0.6s, got: {neg}");
     }
 }

@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -17,21 +17,70 @@ pub struct CleanStats {
     pub cancelled: bool,
 }
 
-/// Motivos tipados de corrupción de archivo para localización limpia en `i18n.rs`.
+/// Motivos objetivos de corrupción física o estructural para localización limpia en `i18n.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CorruptReason {
-    Inaccessible,
-    EmptyFile,
-    Unreadable,
+    IoReadError,
+    EmptyBinaryFile,
+    AllZeroBytes,
     TruncatedHeader,
-    InvalidJpegHeader,
-    CorruptPngSignature,
     InvalidPdfHeader,
+    TruncatedPdfEof,
     InvalidZipOfficeHeader,
-    InvalidJsonUtf8,
-    MalformedJson,
-    InvalidXmlUtf8,
-    TruncatedXml,
+    TruncatedZipEocd,
+    CorruptPngSignature,
+    TruncatedPngIend,
+    InvalidJpegHeader,
+    TruncatedJpegEoi,
+    InvalidImageHeader,
+    InvalidArchiveHeader,
+    InvalidMediaHeader,
+    InvalidSqliteHeader,
+}
+
+impl CorruptReason {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            CorruptReason::IoReadError => "IO_READ_ERROR",
+            CorruptReason::EmptyBinaryFile => "EMPTY_BINARY_FILE",
+            CorruptReason::AllZeroBytes => "ALL_ZERO_BYTES",
+            CorruptReason::TruncatedHeader => "TRUNCATED_HEADER",
+            CorruptReason::InvalidPdfHeader => "INVALID_PDF_HEADER",
+            CorruptReason::TruncatedPdfEof => "TRUNCATED_PDF_EOF",
+            CorruptReason::InvalidZipOfficeHeader => "INVALID_ZIP_OFFICE_HEADER",
+            CorruptReason::TruncatedZipEocd => "TRUNCATED_ZIP_EOCD",
+            CorruptReason::CorruptPngSignature => "CORRUPT_PNG_SIGNATURE",
+            CorruptReason::TruncatedPngIend => "TRUNCATED_PNG_IEND",
+            CorruptReason::InvalidJpegHeader => "INVALID_JPEG_HEADER",
+            CorruptReason::TruncatedJpegEoi => "TRUNCATED_JPEG_EOI",
+            CorruptReason::InvalidImageHeader => "INVALID_IMAGE_HEADER",
+            CorruptReason::InvalidArchiveHeader => "INVALID_ARCHIVE_HEADER",
+            CorruptReason::InvalidMediaHeader => "INVALID_MEDIA_HEADER",
+            CorruptReason::InvalidSqliteHeader => "INVALID_SQLITE_HEADER",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "IO_READ_ERROR" => Some(CorruptReason::IoReadError),
+            "EMPTY_BINARY_FILE" => Some(CorruptReason::EmptyBinaryFile),
+            "ALL_ZERO_BYTES" => Some(CorruptReason::AllZeroBytes),
+            "TRUNCATED_HEADER" => Some(CorruptReason::TruncatedHeader),
+            "INVALID_PDF_HEADER" => Some(CorruptReason::InvalidPdfHeader),
+            "TRUNCATED_PDF_EOF" => Some(CorruptReason::TruncatedPdfEof),
+            "INVALID_ZIP_OFFICE_HEADER" => Some(CorruptReason::InvalidZipOfficeHeader),
+            "TRUNCATED_ZIP_EOCD" => Some(CorruptReason::TruncatedZipEocd),
+            "CORRUPT_PNG_SIGNATURE" => Some(CorruptReason::CorruptPngSignature),
+            "TRUNCATED_PNG_IEND" => Some(CorruptReason::TruncatedPngIend),
+            "INVALID_JPEG_HEADER" => Some(CorruptReason::InvalidJpegHeader),
+            "TRUNCATED_JPEG_EOI" => Some(CorruptReason::TruncatedJpegEoi),
+            "INVALID_IMAGE_HEADER" => Some(CorruptReason::InvalidImageHeader),
+            "INVALID_ARCHIVE_HEADER" => Some(CorruptReason::InvalidArchiveHeader),
+            "INVALID_MEDIA_HEADER" => Some(CorruptReason::InvalidMediaHeader),
+            "INVALID_SQLITE_HEADER" => Some(CorruptReason::InvalidSqliteHeader),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -40,9 +89,17 @@ pub struct CorruptFileEntry {
     pub reason: CorruptReason,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanRoot {
+    pub path: PathBuf,
+    pub max_depth: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IntegrityScanSummary {
     pub total_scanned: usize,
+    pub skipped_locked: usize,
+    pub excluded_dirs: usize,
     pub corrupt_files: Vec<CorruptFileEntry>,
     pub cancelled: bool,
 }
@@ -359,34 +416,156 @@ pub fn clean_matching_files_parallel(
     stats
 }
 
-/// Escáner paralelo de solo lectura para detectar archivos personales dañados (Tarea 12).
+/// Construye la lista de raíces personales sensibles del usuario con profundidad acotada:
+/// - `Desktop`, `Documents`, `Pictures`, `Videos`, `Music`: hasta profundidad 8.
+/// - `Downloads`: profundidad acotada a nivel 2 para evitar sumergirse en SDKs/instaladores extraídos.
+pub fn default_personal_scan_roots() -> Vec<ScanRoot> {
+    let mut roots = Vec::new();
+    if let Ok(profile_dir) = std::env::var("USERPROFILE") {
+        let base = PathBuf::from(profile_dir);
+        for (sub, max_depth) in [
+            ("Desktop", 8usize),
+            ("Documents", 8),
+            ("Pictures", 8),
+            ("Videos", 8),
+            ("Music", 8),
+            ("Downloads", 2),
+        ] {
+            let d = base.join(sub);
+            if d.is_dir() && !is_reparse_point(&d) {
+                roots.push(ScanRoot { path: d, max_depth });
+            }
+        }
+    }
+    roots
+}
+
+const EXCLUDED_DIR_NAMES: &[&str] = &[
+    "windowspowershell",
+    "powershell",
+    "my games",
+    "rockstar games",
+    "electronic arts",
+    "paradox interactive",
+    "saved games",
+    "iisexpress",
+    "node_modules",
+    ".git",
+    ".svn",
+    ".hg",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "bin",
+    "obj",
+    "cache",
+    "caches",
+    "code cache",
+    "gpucache",
+    "renderer",
+    "firstpartysetspreloaded",
+    "temp",
+    "logs",
+    "sdk",
+];
+
+fn is_excluded_scan_dir(path: &Path, extra_excludes: &[String]) -> bool {
+    let name_lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name_lower.is_empty() {
+        return false;
+    }
+    if EXCLUDED_DIR_NAMES.contains(&name_lower.as_str())
+        || name_lower.starts_with("visual studio")
+        || name_lower.contains("-sdk-")
+        || name_lower.contains("_sdk_")
+    {
+        return true;
+    }
+    if !extra_excludes.is_empty() {
+        let full_lower = path.to_string_lossy().to_ascii_lowercase();
+        for ex in extra_excludes {
+            let clean = ex.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if name_lower == clean || full_lower.contains(&clean) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detecta repositorios de código fuente o SDKs por ficheros marcador para no analizar nunca proyectos.
+fn is_dev_project_or_sdk_dir(dir: &Path) -> bool {
+    for marker in [
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "CMakeLists.txt",
+        "pyproject.toml",
+    ] {
+        if dir.join(marker).exists() {
+            return true;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten().take(96) {
+            let name = entry.file_name();
+            if name.to_string_lossy().to_ascii_lowercase().ends_with(".sln") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Escáner paralelo v2 de solo lectura para detectar corrupción física/estructural real en archivos personales (T12).
 pub fn scan_personal_files_parallel(
-    dirs: &[PathBuf],
+    roots: &[ScanRoot],
+    extra_excludes: &[String],
     cpu_load_pct: f32,
     cancel: &AtomicBool,
     background_mode: &AtomicBool,
     progress_cb: Option<&(dyn Fn(f64) + Sync)>,
 ) -> IntegrityScanSummary {
     let mut candidates = Vec::new();
-    for root in dirs {
+    let mut excluded_dirs = 0usize;
+
+    for root in roots {
         if cancel.load(Ordering::Relaxed) {
             return IntegrityScanSummary {
                 cancelled: true,
+                excluded_dirs,
                 ..Default::default()
             };
         }
-        if !root.is_dir() || is_reparse_point(root) {
+        if !root.path.is_dir() || is_reparse_point(&root.path) {
             continue;
         }
-        let mut stack = vec![root.clone()];
-        while let Some(cur) = stack.pop() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.path.clone(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return IntegrityScanSummary {
                     cancelled: true,
+                    excluded_dirs,
                     ..Default::default()
                 };
             }
             if is_reparse_point(&cur) {
+                continue;
+            }
+            if depth > 0
+                && (is_excluded_scan_dir(&cur, extra_excludes) || is_dev_project_or_sdk_dir(&cur))
+            {
+                excluded_dirs += 1;
                 continue;
             }
             let Ok(rd) = fs::read_dir(&cur) else {
@@ -401,8 +580,12 @@ pub fn scan_personal_files_parallel(
                     continue;
                 };
                 if ft.is_dir() {
-                    stack.push(path);
-                } else if ft.is_file() && is_supported_integrity_ext(&path) {
+                    if depth < root.max_depth {
+                        stack.push((path, depth + 1));
+                    } else {
+                        excluded_dirs += 1;
+                    }
+                } else if ft.is_file() && is_supported_integrity_file(&path) {
                     candidates.push(path);
                     if candidates.len() >= 15_000 {
                         break;
@@ -413,6 +596,7 @@ pub fn scan_personal_files_parallel(
     }
 
     let total = AtomicUsize::new(0);
+    let skipped_locked = AtomicUsize::new(0);
     let cand_total = candidates.len().max(1);
     let bg_now = background_mode.load(Ordering::Relaxed);
     let corrupt: Vec<CorruptFileEntry> =
@@ -431,11 +615,17 @@ pub fn scan_personal_files_parallel(
                                 cb((done as f64 / cand_total as f64).clamp(0.05, 0.96));
                             }
                         }
-                        if let Err(reason) = validate_file_magic(path) {
-                            local.push(CorruptFileEntry {
-                                path: path.clone(),
-                                reason,
-                            });
+                        match validate_file_integrity(path) {
+                            FileCheckResult::Ok => {}
+                            FileCheckResult::SkippedInUse => {
+                                skipped_locked.fetch_add(1, Ordering::Relaxed);
+                            }
+                            FileCheckResult::Corrupt(reason) => {
+                                local.push(CorruptFileEntry {
+                                    path: path.clone(),
+                                    reason,
+                                });
+                            }
                         }
                     }
                     if background_mode.load(Ordering::Relaxed) {
@@ -448,79 +638,372 @@ pub fn scan_personal_files_parallel(
 
     IntegrityScanSummary {
         total_scanned: total.load(Ordering::Relaxed),
+        skipped_locked: skipped_locked.load(Ordering::Relaxed),
+        excluded_dirs,
         corrupt_files: corrupt,
         cancelled: cancel.load(Ordering::Relaxed),
     }
 }
 
-fn is_supported_integrity_ext(path: &Path) -> bool {
+/// Revalida una ruta previamente registrada bajo el motor v2 (usado al pulsar `↻`).
+/// Devuelve `None` si el archivo ya no existe, está en uso o es íntegro; `Some(reason)` si sigue corrupto.
+pub fn revalidate_file_integrity(path: &Path) -> Option<CorruptReason> {
+    if !path.is_file() || is_reparse_point(path) {
+        return None;
+    }
+    if !is_supported_integrity_file(path) {
+        return None;
+    }
+    match validate_file_integrity(path) {
+        FileCheckResult::Corrupt(reason) => Some(reason),
+        FileCheckResult::Ok | FileCheckResult::SkippedInUse => None,
+    }
+}
+
+fn is_supported_integrity_file(path: &Path) -> bool {
+    let fname_lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    // Omitir archivos de caché de miniaturas de Windows
+    if matches!(fname_lower.as_str(), "thumbs.db" | "ehthumbs.db" | "desktop.ini") {
+        return false;
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "pdf" | "zip" | "docx" | "xlsx" | "pptx" | "json" | "xml"
+        "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "mp4"
+            | "mov"
+            | "m4a"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "flac"
+            | "sqlite"
+            | "sqlite3"
+            | "json"
+            | "xml"
     )
 }
 
-fn validate_file_magic(path: &Path) -> Result<(), CorruptReason> {
-    let meta = fs::metadata(path).map_err(|_| CorruptReason::Inaccessible)?;
-    let len = meta.len();
-    if len == 0 {
-        return Err(CorruptReason::EmptyFile);
+fn is_binary_non_empty_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "mp4"
+            | "mov"
+            | "m4a"
+            | "mkv"
+            | "webm"
+            | "mp3"
+            | "flac"
+            | "sqlite"
+            | "sqlite3"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileCheckResult {
+    Ok,
+    SkippedInUse,
+    Corrupt(CorruptReason),
+}
+
+fn is_in_use_or_permission_err(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
     }
+    // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn read_slice_at(f: &mut File, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; max_len];
+    let mut total = 0usize;
+    while total < max_len {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+/// Detecta relleno íntegro de bytes nulos `0x00` (corrupción clásica NTFS tras BSOD o corte eléctrico)
+/// sin cargar archivos grandes en RAM: lectura completa si `<= 64 KB`, o muestreo cabeza/centro/cola de 4 KB.
+fn is_all_zero_file(f: &mut File, len: u64) -> std::io::Result<bool> {
+    if len == 0 {
+        return Ok(false);
+    }
+    if len <= 65_536 {
+        let all = read_slice_at(f, 0, len as usize)?;
+        return Ok(!all.is_empty() && all.iter().all(|&b| b == 0));
+    }
+    let sample_sz = 4096usize;
+    let head = read_slice_at(f, 0, sample_sz)?;
+    if head.iter().any(|&b| b != 0) {
+        return Ok(false);
+    }
+    let mid_off = (len / 2).saturating_sub((sample_sz / 2) as u64);
+    let mid = read_slice_at(f, mid_off, sample_sz)?;
+    if mid.iter().any(|&b| b != 0) {
+        return Ok(false);
+    }
+    let tail_off = len.saturating_sub(sample_sz as u64);
+    let tail = read_slice_at(f, tail_off, sample_sz)?;
+    Ok(!tail.is_empty() && tail.iter().all(|&b| b == 0))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn validate_file_integrity(path: &Path) -> FileCheckResult {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+        Err(e) if e.kind() == ErrorKind::NotFound => return FileCheckResult::Ok,
+        Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+    };
+    let len = meta.len();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    let mut f = File::open(path).map_err(|_| CorruptReason::Unreadable)?;
-    let mut head = [0u8; 16];
-    let n = f.read(&mut head).unwrap_or(0);
-    if n < 2 {
-        return Err(CorruptReason::TruncatedHeader);
+    if len == 0 {
+        return if is_binary_non_empty_ext(&ext) {
+            FileCheckResult::Corrupt(CorruptReason::EmptyBinaryFile)
+        } else {
+            FileCheckResult::Ok
+        };
+    }
+
+    let mut f = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+        Err(e) if e.kind() == ErrorKind::NotFound => return FileCheckResult::Ok,
+        Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+    };
+
+    // 1. Verificar relleno íntegro de bytes nulos 0x00 (aplica a todos los formatos incluyendo texto/XML/JSON)
+    match is_all_zero_file(&mut f, len) {
+        Ok(true) => return FileCheckResult::Corrupt(CorruptReason::AllZeroBytes),
+        Ok(false) => {}
+        Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+        Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+    }
+
+    // 2. Archivos de texto/XML/JSON: solo fallan ante I/O o relleno 0x00 (cero falsos positivos por UTF-16/JSONC/NDJSON)
+    if matches!(ext.as_str(), "json" | "xml") {
+        return FileCheckResult::Ok;
+    }
+
+    let head_len = (len.min(4096)) as usize;
+    let head = match read_slice_at(&mut f, 0, head_len) {
+        Ok(b) => b,
+        Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+        Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+    };
+    if head.len() < 4 {
+        return FileCheckResult::Corrupt(CorruptReason::TruncatedHeader);
     }
 
     match ext.as_str() {
-        "jpg" | "jpeg" => {
-            if head[0] != 0xFF || head[1] != 0xD8 {
-                return Err(CorruptReason::InvalidJpegHeader);
+        "pdf" => {
+            let probe = &head[..head.len().min(1024)];
+            if !contains_bytes(probe, b"%PDF-") {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidPdfHeader);
+            }
+            let tail_off = len.saturating_sub(4096);
+            let tail = match read_slice_at(&mut f, tail_off, 4096) {
+                Ok(b) => b,
+                Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+                Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+            };
+            if !contains_bytes(&tail, b"%%EOF") {
+                return FileCheckResult::Corrupt(CorruptReason::TruncatedPdfEof);
+            }
+        }
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "zip" => {
+            // Documentos Office cifrados con contraseña usan contenedor OLE2 (D0 CF 11 E0 A1 B1 1A E1)
+            let is_ole2 = head.len() >= 8
+                && head[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+            if is_ole2 && matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
+                return FileCheckResult::Ok;
+            }
+            let valid_pk = &head[..4] == b"PK\x03\x04"
+                || (ext == "zip" && &head[..4] == b"PK\x05\x06");
+            if !valid_pk {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidZipOfficeHeader);
+            }
+            // End of Central Directory (PK\x05\x06) en los últimos 65.557 bytes
+            let tail_sz = (len.min(65_557)) as usize;
+            let tail_off = len.saturating_sub(tail_sz as u64);
+            let tail = match read_slice_at(&mut f, tail_off, tail_sz) {
+                Ok(b) => b,
+                Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+                Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+            };
+            if !contains_bytes(&tail, b"PK\x05\x06") {
+                return FileCheckResult::Corrupt(CorruptReason::TruncatedZipEocd);
             }
         }
         "png" => {
             let sig = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-            if n < 8 || head[..8] != sig {
-                return Err(CorruptReason::CorruptPngSignature);
+            if head.len() < 8 || head[..8] != sig {
+                return FileCheckResult::Corrupt(CorruptReason::CorruptPngSignature);
+            }
+            let tail_sz = (len.min(64)) as usize;
+            let tail_off = len.saturating_sub(tail_sz as u64);
+            let tail = match read_slice_at(&mut f, tail_off, tail_sz) {
+                Ok(b) => b,
+                Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+                Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+            };
+            if !contains_bytes(&tail, b"IEND") {
+                return FileCheckResult::Corrupt(CorruptReason::TruncatedPngIend);
             }
         }
-        "pdf" => {
-            if n < 4 || &head[..4] != b"%PDF" {
-                return Err(CorruptReason::InvalidPdfHeader);
+        "jpg" | "jpeg" => {
+            if head[0] != 0xFF || head[1] != 0xD8 || head[2] != 0xFF {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidJpegHeader);
+            }
+            // Buscar marcador EOI (FF D9) en los últimos 4096 B (cubre trailers EXIF/XMP/Motion Photo)
+            let tail_sz = (len.min(4096)) as usize;
+            let tail_off = len.saturating_sub(tail_sz as u64);
+            let tail = match read_slice_at(&mut f, tail_off, tail_sz) {
+                Ok(b) => b,
+                Err(e) if is_in_use_or_permission_err(&e) => return FileCheckResult::SkippedInUse,
+                Err(_) => return FileCheckResult::Corrupt(CorruptReason::IoReadError),
+            };
+            if !contains_bytes(&tail, &[0xFF, 0xD9]) {
+                return FileCheckResult::Corrupt(CorruptReason::TruncatedJpegEoi);
             }
         }
-        "zip" | "docx" | "xlsx" | "pptx" => {
-            if n < 4 || head[0] != b'P' || head[1] != b'K' {
-                return Err(CorruptReason::InvalidZipOfficeHeader);
+        "gif" => {
+            if head.len() < 6 || (&head[..6] != b"GIF87a" && &head[..6] != b"GIF89a") {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidImageHeader);
             }
         }
-        "json" => {
-            if len <= 2_097_152 {
-                let raw = fs::read_to_string(path).map_err(|_| CorruptReason::InvalidJsonUtf8)?;
-                serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
-                    .map_err(|_| CorruptReason::MalformedJson)?;
+        "webp" => {
+            if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidImageHeader);
             }
         }
-        "xml" if len <= 2_097_152 => {
-            let raw = fs::read_to_string(path).map_err(|_| CorruptReason::InvalidXmlUtf8)?;
-            let t = raw.trim_start_matches('\u{feff}').trim();
-            if !t.starts_with('<') || !t.ends_with('>') {
-                return Err(CorruptReason::TruncatedXml);
+        "bmp" => {
+            if head.len() < 14 || &head[..2] != b"BM" {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidImageHeader);
             }
+            let declared = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as u64;
+            if declared > 0 && declared > len.saturating_add(64) {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidImageHeader);
+            }
+        }
+        "tif" | "tiff" => {
+            if &head[..4] != b"II\x2A\x00" && &head[..4] != b"MM\x00\x2A" {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidImageHeader);
+            }
+        }
+        "7z" => {
+            if head.len() < 6 || head[..6] != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidArchiveHeader);
+            }
+        }
+        "rar" => {
+            if head.len() < 7
+                || (head[..7] != [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00]
+                    && head[..7] != [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01])
+            {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidArchiveHeader);
+            }
+        }
+        "mp4" | "m4a" => {
+            let probe = &head[..head.len().min(32)];
+            if !contains_bytes(probe, b"ftyp") {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidMediaHeader);
+            }
+        }
+        "mov" => {
+            let probe = &head[..head.len().min(32)];
+            let valid_qt = [b"ftyp", b"moov", b"mdat", b"wide", b"free"]
+                .iter()
+                .any(|atom| contains_bytes(probe, *atom));
+            if !valid_qt {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidMediaHeader);
+            }
+        }
+        "mkv" | "webm" => {
+            if head[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidMediaHeader);
+            }
+        }
+        "flac" => {
+            if &head[..4] != b"fLaC" {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidMediaHeader);
+            }
+        }
+        "mp3" => {
+            let has_id3 = head.len() >= 3 && &head[..3] == b"ID3";
+            let has_sync = head
+                .windows(2)
+                .any(|w| w[0] == 0xFF && (w[1] & 0xE0) == 0xE0);
+            if !has_id3 && !has_sync {
+                return FileCheckResult::Corrupt(CorruptReason::InvalidMediaHeader);
+            }
+        }
+        "sqlite" | "sqlite3" if head.len() < 16 || &head[..16] != b"SQLite format 3\0" => {
+            return FileCheckResult::Corrupt(CorruptReason::InvalidSqliteHeader);
         }
         _ => {}
     }
-    Ok(())
+
+    FileCheckResult::Ok
 }
 
 #[cfg(test)]
@@ -625,5 +1108,179 @@ mod tests {
         assert_eq!(compute_optimal_threads_for_mode(16, 20.0, 1000, true), 2);
         assert_eq!(compute_optimal_threads_for_mode(8, 70.0, 1000, true), 1);
         assert_eq!(compute_optimal_threads_for_mode(2, 10.0, 1000, true), 1);
+    }
+
+    #[test]
+    fn t12_v2_reproduces_v113_false_positives_and_exclusions_with_zero_corrupt() {
+        let base = std::env::temp_dir().join("limpia_win_test_t12_v114_clean");
+        let _ = fs::remove_dir_all(&base);
+        let docs = base.join("Documents");
+        let downloads = base.join("Downloads");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+
+        // 1. Reproducir los falsos positivos exactos de v1.1.3 (tanto en subcarpetas excluidas como en raíz)
+        let ps_dir = docs.join("WindowsPowerShell\\Modules\\ps2exe\\1.0.18");
+        fs::create_dir_all(&ps_dir).unwrap();
+        let mut utf16_xml = vec![0xFF, 0xFE];
+        for cu in "<Objs Version=\"1.1.0.1\"></Objs>".encode_utf16() {
+            utf16_xml.extend_from_slice(&cu.to_le_bytes());
+        }
+        fs::write(ps_dir.join("PSGetModuleInfo.xml"), &utf16_xml).unwrap();
+        // También directamente en raíz personal: UTF-16 XML válido jamás debe marcarse dañado
+        fs::write(docs.join("direct_utf16.xml"), &utf16_xml).unwrap();
+
+        let rockstar_dir = docs.join("Rockstar Games\\Social Club\\Launcher\\Renderer\\FirstPartySetsPreloaded\\1");
+        fs::create_dir_all(&rockstar_dir).unwrap();
+        let ndjson = b"{\"primary\":\"https://a.example\"}\n{\"primary\":\"https://b.example\"}\n";
+        fs::write(rockstar_dir.join("sets.json"), ndjson).unwrap();
+        fs::write(docs.join("direct_ndjson.json"), ndjson).unwrap();
+
+        let sdk_dir = downloads.join("streamline-sdk-v2.14.16\\project\\vs2019");
+        fs::create_dir_all(&sdk_dir).unwrap();
+        let jsonc = b"// comment\n{\"name\": \"sdk\", /* trailing comma */ }\n";
+        fs::write(sdk_dir.join("template.json"), jsonc).unwrap();
+        fs::write(docs.join("direct_jsonc.json"), jsonc).unwrap();
+
+        // 2. Carpeta de repositorio con marcador .git / Cargo.toml + exclusión personalizada del usuario
+        let repo_dir = docs.join("MyRustRepo");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(repo_dir.join("Cargo.toml"), b"[package]\nname=\"demo\"\n").unwrap();
+        fs::write(repo_dir.join("corrupt_inside_repo.pdf"), b"not-a-pdf").unwrap();
+
+        let custom_excl = docs.join("MiCarpetaExcluida");
+        fs::create_dir_all(&custom_excl).unwrap();
+        fs::write(custom_excl.join("corrupt_ignored.pdf"), b"not-a-pdf").unwrap();
+
+        // 3. thumbs.db / .db genéricos (omitidos en v1.1.4)
+        fs::write(docs.join("Thumbs.db"), b"NOT_SQLITE_THUMB_CACHE").unwrap();
+        fs::write(docs.join("ehthumbs.db"), b"NOT_SQLITE_THUMB_CACHE").unwrap();
+        fs::write(docs.join("legacy_app.db"), b"CUSTOM_BINARY_DB_FORMAT").unwrap();
+
+        // 4. .docx cifrado con contraseña (firma OLE2 D0 CF 11 E0 A1 B1 1A E1)
+        let mut ole2_docx = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole2_docx.extend_from_slice(&[0x01; 256]);
+        fs::write(docs.join("encrypted_office.docx"), &ole2_docx).unwrap();
+
+        // 5. .mov con átomo QuickTime válido (moov / wide)
+        let mut qt_mov = vec![0x00, 0x00, 0x00, 0x20];
+        qt_mov.extend_from_slice(b"moov");
+        qt_mov.extend_from_slice(&[0x11; 64]);
+        fs::write(docs.join("clip.mov"), &qt_mov).unwrap();
+
+        // 6. .jpg válido con EOI (FF D9) seguido de 512 B de trailer XMP/Motion Photo (< 4096 B)
+        let mut jpg_xmp = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpg_xmp.extend_from_slice(&[0x42; 128]);
+        jpg_xmp.extend_from_slice(&[0xFF, 0xD9]);
+        jpg_xmp.extend_from_slice(&[0x58; 512]);
+        fs::write(docs.join("motion_photo.jpg"), &jpg_xmp).unwrap();
+
+        // 7. Archivos sanos estándar: PDF, ZIP/DOCX, PNG, SQLite3
+        fs::write(docs.join("ok.pdf"), b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n").unwrap();
+        fs::write(
+            docs.join("ok.zip"),
+            b"PK\x03\x04\x14\x00\x00\x00dataPK\x05\x06\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        let mut ok_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        ok_png.extend_from_slice(b"IEND\xAE\x42\x60\x82");
+        fs::write(docs.join("ok.png"), &ok_png).unwrap();
+        let mut ok_sqlite = b"SQLite format 3\0".to_vec();
+        ok_sqlite.extend_from_slice(&[0x01; 64]);
+        fs::write(docs.join("ok.sqlite3"), &ok_sqlite).unwrap();
+
+        let roots = vec![
+            ScanRoot {
+                path: docs,
+                max_depth: 8,
+            },
+            ScanRoot {
+                path: downloads,
+                max_depth: 2,
+            },
+        ];
+        let extra = vec!["MiCarpetaExcluida".to_string()];
+        let cancel = AtomicBool::new(false);
+        let bg = AtomicBool::new(false);
+        let summary = scan_personal_files_parallel(&roots, &extra, 15.0, &cancel, &bg, None);
+
+        assert!(!summary.cancelled);
+        assert!(summary.excluded_dirs >= 4, "Expected app/SDK/repo/user exclusions, got {}", summary.excluded_dirs);
+        assert!(
+            summary.corrupt_files.is_empty(),
+            "Expected ZERO false positives, got: {:?}",
+            summary.corrupt_files
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t12_v2_detects_real_physical_and_structural_corruption() {
+        let base = std::env::temp_dir().join("limpia_win_test_t12_v114_corrupt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. PDF truncado sin %%EOF
+        let trunc_pdf = base.join("trunc.pdf");
+        fs::write(&trunc_pdf, b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n").unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&trunc_pdf),
+            Some(CorruptReason::TruncatedPdfEof)
+        );
+
+        // 2. DOCX/ZIP truncado sin EOCD (PK\x05\x06)
+        let trunc_docx = base.join("trunc.docx");
+        fs::write(&trunc_docx, b"PK\x03\x04\x14\x00\x00\x00partial_stream_without_eocd").unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&trunc_docx),
+            Some(CorruptReason::TruncatedZipEocd)
+        );
+
+        // 3. PNG truncado sin chunk IEND
+        let trunc_png = base.join("trunc.png");
+        fs::write(
+            &trunc_png,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R'],
+        )
+        .unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&trunc_png),
+            Some(CorruptReason::TruncatedPngIend)
+        );
+
+        // 4. Relleno íntegro de bytes nulos 0x00 (> 0 B, incluyendo .json y .pdf)
+        let zero_json = base.join("bsod_zeroed.json");
+        fs::write(&zero_json, vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&zero_json),
+            Some(CorruptReason::AllZeroBytes)
+        );
+
+        // 5. Binario 0 B (JPEG vacío)
+        let empty_jpg = base.join("empty.jpg");
+        fs::write(&empty_jpg, b"").unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&empty_jpg),
+            Some(CorruptReason::EmptyBinaryFile)
+        );
+
+        // 6. SQLite con cabecera corrupta
+        let bad_sqlite = base.join("broken.sqlite");
+        fs::write(&bad_sqlite, b"NOT_A_SQLITE_HEADER_1234567890").unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&bad_sqlite),
+            Some(CorruptReason::InvalidSqliteHeader)
+        );
+
+        // 7. MOV sin átomos QuickTime válidos
+        let bad_mov = base.join("broken.mov");
+        fs::write(&bad_mov, b"\x12\x34\x56\x78GARBAGE_BYTES_NO_QT_ATOMS_HERE").unwrap();
+        assert_eq!(
+            revalidate_file_integrity(&bad_mov),
+            Some(CorruptReason::InvalidMediaHeader)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -3091,7 +3091,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.1.3.json` localizado) con Fluent 2 Motion.
+    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.1.4.json` localizado) con Fluent 2 Motion.
     fn draw_changelog_modal(&self, e: f32) {
         let e = e.clamp(0.0, 1.0);
         let l = self.layout;

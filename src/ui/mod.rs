@@ -41,6 +41,7 @@ use crate::core::{
     JobKind, LogLevel, Profile, RunOutcome, WorkerEvent, TASK_KEYS,
 };
 use crate::eta::{format_activity_running_label, format_status_right_running, MIN_STAGE_SEC};
+use crate::hardware::telemetry::refresh_specs_thermal_lines;
 use crate::hardware::{
     collect_system_specs_localized, format_disk_card_label, install_pawnio_official,
     is_pawnio_installed, scan_all_disks_smart_localized, select_primary_ssd,
@@ -51,8 +52,9 @@ use crate::i18n::{
     fmt_status_start_maint, fmt_status_start_opt, state_label, tr, LanguagePreference, LogMessage,
 };
 use crate::metrics::{
-    current_timestamp_compact, current_timestamp_iso, save_metrics, save_settings,
-    smart_purge_artifacts, EtaRunRecord, NvmeLifetimeSnapshot, ThemeMode,
+    current_timestamp_compact, current_timestamp_iso, revalidate_persisted_corrupt_files,
+    save_metrics, save_settings, smart_purge_artifacts, EtaRunRecord, NvmeLifetimeSnapshot,
+    ThemeMode, INTEGRITY_SCANNER_VERSION,
 };
 use crate::ui::layout::Layout;
 use crate::ui::renderer::D2DRenderer;
@@ -181,11 +183,13 @@ impl AppWindow {
     fn spawn_telemetry_worker(&mut self) {
         let (tx, rx) = mpsc::channel();
         let trigger = Arc::new(AtomicBool::new(false));
+        let reinit_counters = Arc::new(AtomicBool::new(false));
         let reload_pawnio = Arc::new(AtomicBool::new(false));
         let sim_no_pawnio = Arc::new(AtomicBool::new(self.state.dev_sim_no_pawnio));
         let stop = Arc::new(AtomicBool::new(false));
         let minimized = Arc::new(AtomicBool::new(false));
         let trigger_w = Arc::clone(&trigger);
+        let reinit_w = Arc::clone(&reinit_counters);
         let reload_w = Arc::clone(&reload_pawnio);
         let sim_w = Arc::clone(&sim_no_pawnio);
         let stop_w = Arc::clone(&stop);
@@ -194,6 +198,7 @@ impl AppWindow {
 
         self.state.telemetry_rx = Some(rx);
         self.state.telemetry_trigger = Some(trigger);
+        self.state.telemetry_reinit_counters = Some(reinit_counters);
         self.state.telemetry_reload_pawnio = Some(reload_pawnio);
         self.state.telemetry_sim_no_pawnio = Some(sim_no_pawnio);
         self.state.telemetry_stop = Some(stop);
@@ -205,6 +210,9 @@ impl AppWindow {
             while !stop_w.load(Ordering::Relaxed) {
                 if reload_w.swap(false, Ordering::SeqCst) {
                     sampler.reload_pawnio(sim_w.load(Ordering::Relaxed));
+                }
+                if reinit_w.swap(false, Ordering::SeqCst) {
+                    sampler.reinit_counters();
                 }
                 let sample = sampler.sample();
                 if tx.send(sample).is_err() {
@@ -227,7 +235,10 @@ impl AppWindow {
                     10
                 };
                 for _ in 0..slices {
-                    if stop_w.load(Ordering::Relaxed) || reload_w.load(Ordering::Relaxed) {
+                    if stop_w.load(Ordering::Relaxed)
+                        || reload_w.load(Ordering::Relaxed)
+                        || reinit_w.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     if trigger_w.swap(false, Ordering::SeqCst) {
@@ -244,6 +255,14 @@ impl AppWindow {
         if let Some(trig) = &self.state.telemetry_trigger {
             trig.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Fuerza la reapertura de contadores PDH/IOCTL y un muestreo inmediato (tras `lodctr /r` en T11 o al pulsar `↻`).
+    fn reinit_telemetry_counters_now(&self) {
+        if let Some(reinit) = &self.state.telemetry_reinit_counters {
+            reinit.store(true, Ordering::SeqCst);
+        }
+        self.trigger_telemetry_now();
     }
 
     fn start_pawnio_install(&mut self) {
@@ -267,10 +286,33 @@ impl AppWindow {
     }
 
     fn spawn_hw_probe(&mut self, mode: HwProbeMode) {
+        // Si ya hay un sondeo en vuelo, nunca dejamos banderas atascadas ni pisamos el canal activo:
+        // encolamos un refresco manual pendiente que se lanzará automáticamente al concluir el actual.
+        if self.state.hw_rx.is_some() {
+            match mode {
+                HwProbeMode::Manual => {
+                    self.state.pending_manual_refresh = true;
+                    self.state.refresh_min_spin = MIN_REFRESH_SPIN_SEC;
+                    self.state.refresh_busy = true;
+                    if !self.state.is_running() {
+                        self.state.reset_post_run_visuals_for_refresh();
+                        self.recompute_layout();
+                    }
+                }
+                HwProbeMode::QuickCheck | HwProbeMode::ForceDev => {
+                    self.state.ssd_min_spin = MIN_REFRESH_SPIN_SEC;
+                }
+                HwProbeMode::Boot => {}
+            }
+            self.invalidate();
+            return;
+        }
+
         match mode {
             HwProbeMode::Manual => {
                 self.state.refresh_min_spin = MIN_REFRESH_SPIN_SEC;
                 self.state.refresh_busy = true;
+                self.state.pending_manual_refresh = false;
             }
             HwProbeMode::QuickCheck | HwProbeMode::ForceDev => {
                 self.state.ssd_min_spin = MIN_REFRESH_SPIN_SEC;
@@ -279,28 +321,44 @@ impl AppWindow {
             HwProbeMode::Boot => {}
         }
 
-        if self.state.hw_rx.is_some() {
-            self.invalidate();
-            return;
-        }
         let lang = self.state.lang();
         let s = tr(lang);
         let thermal_ctx = self.state.current_thermal_context();
-        if matches!(
-            mode,
-            HwProbeMode::QuickCheck | HwProbeMode::Manual | HwProbeMode::ForceDev
-        ) && !self.state.is_running()
-        {
-            self.state.run_state = RunVisualState::Idle;
-            self.state.status_text = match mode {
-                HwProbeMode::QuickCheck => s.status_smart_quick.to_string(),
-                _ => s.status_refreshing.to_string(),
-            };
+        if !self.state.is_running() {
+            match mode {
+                HwProbeMode::Manual => {
+                    self.state.reset_post_run_visuals_for_refresh();
+                    self.recompute_layout();
+                }
+                HwProbeMode::QuickCheck | HwProbeMode::ForceDev => {
+                    self.state.run_state = RunVisualState::Idle;
+                    self.state.status_text = match mode {
+                        HwProbeMode::QuickCheck => s.status_smart_quick.to_string(),
+                        _ => s.status_refreshing.to_string(),
+                    };
+                    self.recompute_layout();
+                }
+                HwProbeMode::Boot => {}
+            }
         }
         let (tx, rx) = mpsc::channel();
         self.state.hw_rx = Some(rx);
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
+            struct WakeOnDrop(isize);
+            impl Drop for WakeOnDrop {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(self.0 as *mut _),
+                            WM_APP_WAKE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            let _wake_guard = WakeOnDrop(hwnd_raw);
             let disks = scan_all_disks_smart_localized(lang);
             let primary_ssd = select_primary_ssd(&disks);
             let specs = collect_system_specs_localized(
@@ -314,9 +372,6 @@ impl AppWindow {
                 disks,
                 primary_ssd,
             });
-            unsafe {
-                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
-            }
         });
         self.invalidate();
     }
@@ -433,6 +488,7 @@ impl AppWindow {
             cpu_load_pct: self.state.telemetry.cpu_sustained_pct,
             initial_eta_sec: self.state.eta.initial_planned_sec(),
             thermal_ctx: self.state.current_thermal_context(),
+            integrity_exclude_dirs: self.state.settings.integrity_exclude_dirs.clone(),
             lang,
             paths: self.state.paths.clone(),
         };
@@ -652,6 +708,9 @@ impl AppWindow {
             self.state
                 .session_hw
                 .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
+            // Mantener sincronizadas las temperaturas en «Especificaciones del sistema» al vuelo
+            let live_th = self.state.current_thermal_context();
+            refresh_specs_thermal_lines(&mut self.state.specs, &live_th, lang);
             let next_alerts = (
                 self.state.has_cpu_temp_alert(),
                 self.state.has_ram_temp_alert(),
@@ -705,95 +764,124 @@ impl AppWindow {
             dirty = true;
         }
 
-        // 1. Hardware & SMART probe
-        let hw_done = if let Some(rx) = &self.state.hw_rx {
-            rx.try_recv().ok()
-        } else {
-            None
-        };
-        if let Some(res) = hw_done {
-            self.state.hw_rx = None;
-            match res.mode {
-                HwProbeMode::Manual => self.state.refresh_busy = false,
-                HwProbeMode::QuickCheck | HwProbeMode::ForceDev => self.state.ssd_busy = false,
-                HwProbeMode::Boot => {
-                    self.state.refresh_busy = false;
-                    self.state.ssd_busy = false;
-                }
+        // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
+        enum HwPoll {
+            Pending,
+            Done(Box<HwProbeResult>),
+            Disconnected,
+        }
+        let hw_poll = if let Some(rx) = &self.state.hw_rx {
+            match rx.try_recv() {
+                Ok(res) => HwPoll::Done(Box::new(res)),
+                Err(mpsc::TryRecvError::Empty) => HwPoll::Pending,
+                Err(mpsc::TryRecvError::Disconnected) => HwPoll::Disconnected,
             }
-            self.state.specs = res.specs;
-            self.apply_specs_to_metrics();
+        } else {
+            HwPoll::Pending
+        };
+        match hw_poll {
+            HwPoll::Pending => {}
+            HwPoll::Disconnected => {
+                self.state.hw_rx = None;
+                self.state.refresh_busy = false;
+                self.state.ssd_busy = false;
+                self.state.pending_manual_refresh = false;
+                dirty = true;
+            }
+            HwPoll::Done(res) => {
+                self.state.hw_rx = None;
+                match res.mode {
+                    HwProbeMode::Manual => self.state.refresh_busy = false,
+                    HwProbeMode::QuickCheck | HwProbeMode::ForceDev => self.state.ssd_busy = false,
+                    HwProbeMode::Boot => {
+                        if !self.state.pending_manual_refresh {
+                            self.state.refresh_busy = false;
+                        }
+                        self.state.ssd_busy = false;
+                    }
+                }
+                self.state.specs = res.specs;
+                let live_th = self.state.current_thermal_context();
+                refresh_specs_thermal_lines(&mut self.state.specs, &live_th, lang);
+                self.apply_specs_to_metrics();
+                // Revalidar rutas corruptas persistidas para que cualquier archivo ya saneado o inexistente
+                // actualice corruptFilesCount y el estado global al instante al pulsar ↻.
+                let _ = revalidate_persisted_corrupt_files(&mut self.state.metrics, lang);
 
-            if let Some(ssd) = res.primary_ssd {
-                self.apply_primary_ssd_to_state(&ssd);
-                self.state
-                    .session_hw
-                    .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
+                if let Some(ssd) = res.primary_ssd {
+                    self.apply_primary_ssd_to_state(&ssd);
+                    self.state
+                        .session_hw
+                        .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
 
-                let _ = save_metrics(
-                    &self.state.paths.metrics_path,
-                    &mut self.state.metrics,
-                    lang,
-                );
-                self.state.refresh_health_evaluation();
+                    self.state.refresh_health_evaluation();
+                    let _ = save_metrics(
+                        &self.state.paths.metrics_path,
+                        &mut self.state.metrics,
+                        lang,
+                    );
 
-                if matches!(res.mode, HwProbeMode::QuickCheck | HwProbeMode::ForceDev)
-                    && !self.state.is_running()
-                {
-                    for d in &res.disks {
-                        self.state.push_log_msg(
-                            LogLevel::Info,
-                            LogMessage::SmartLine {
-                                summary: d.summary_line.clone(),
-                            },
+                    if matches!(res.mode, HwProbeMode::QuickCheck | HwProbeMode::ForceDev)
+                        && !self.state.is_running()
+                    {
+                        for d in &res.disks {
+                            self.state.push_log_msg(
+                                LogLevel::Info,
+                                LogMessage::SmartLine {
+                                    summary: d.summary_line.clone(),
+                                },
+                            );
+                        }
+                        let is_crit = ssd.critical_warning != 0
+                            || ssd.health_pct.map(|p| p < 50).unwrap_or(false);
+                        self.state.run_state = if is_crit {
+                            RunVisualState::Error
+                        } else {
+                            RunVisualState::Idle
+                        };
+                        self.state.status_text = format!(
+                            "SMART: {} · {} · {}",
+                            ssd.model,
+                            ssd.health_pct
+                                .map(|p| format!("{p}%"))
+                                .unwrap_or_else(|| s.nd.to_string()),
+                            ssd.temp_c
+                                .map(|c| format!("{c} °C"))
+                                .unwrap_or_else(|| s.nd.to_string()),
+                        );
+                    } else if res.mode == HwProbeMode::Manual && !self.state.is_running() {
+                        let ssd_pct_txt = ssd
+                            .health_pct
+                            .map(|p| format!("{p}%"))
+                            .unwrap_or_else(|| s.nd.to_string());
+                        self.state.status_text = fmt_manual_refresh_status(
+                            lang,
+                            &self.state.telemetry.disk_model_label,
+                            &ssd_pct_txt,
+                            self.state.health_state,
                         );
                     }
-                    let is_crit = ssd.critical_warning != 0
-                        || ssd.health_pct.map(|p| p < 50).unwrap_or(false);
-                    self.state.run_state = if is_crit {
-                        RunVisualState::Error
-                    } else {
-                        RunVisualState::Idle
-                    };
-                    self.state.status_text = format!(
-                        "SMART: {} · {} · {}",
-                        ssd.model,
-                        ssd.health_pct
-                            .map(|p| format!("{p}%"))
-                            .unwrap_or_else(|| s.nd.to_string()),
-                        ssd.temp_c
-                            .map(|c| format!("{c} °C"))
-                            .unwrap_or_else(|| s.nd.to_string()),
-                    );
-                } else if res.mode == HwProbeMode::Manual && !self.state.is_running() {
-                    let ssd_pct_txt = ssd
-                        .health_pct
-                        .map(|p| format!("{p}%"))
-                        .unwrap_or_else(|| s.nd.to_string());
-                    self.state.status_text = fmt_manual_refresh_status(
+                    self.state.primary_ssd = Some(ssd);
+                } else {
+                    self.state
+                        .session_hw
+                        .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
+                    self.state.refresh_health_evaluation();
+                    let _ = save_metrics(
+                        &self.state.paths.metrics_path,
+                        &mut self.state.metrics,
                         lang,
-                        &self.state.telemetry.disk_model_label,
-                        &ssd_pct_txt,
-                        self.state.health_state,
                     );
+                    if res.mode != HwProbeMode::Boot && !self.state.is_running() {
+                        self.state.status_text = s.status_no_nvme.to_string();
+                    }
                 }
-                self.state.primary_ssd = Some(ssd);
-            } else {
-                self.state
-                    .session_hw
-                    .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
-                let _ = save_metrics(
-                    &self.state.paths.metrics_path,
-                    &mut self.state.metrics,
-                    lang,
-                );
-                self.state.refresh_health_evaluation();
-                if res.mode != HwProbeMode::Boot && !self.state.is_running() {
-                    self.state.status_text = s.status_no_nvme.to_string();
-                }
-            }
 
-            dirty = true;
+                if std::mem::take(&mut self.state.pending_manual_refresh) {
+                    self.spawn_hw_probe(HwProbeMode::Manual);
+                }
+                dirty = true;
+            }
         }
 
         // 2. Worker events
@@ -896,6 +984,8 @@ impl AppWindow {
                             self.state.progress_target = snap.progress_pct as f32;
                             self.state.eta_text = String::new();
                             self.state.specs = *specs;
+                            let live_th = self.state.current_thermal_context();
+                            refresh_specs_thermal_lines(&mut self.state.specs, &live_th, lang);
                             self.apply_specs_to_metrics();
                             if let Some(ssd) = *primary_ssd {
                                 self.apply_primary_ssd_to_state(&ssd);
@@ -924,6 +1014,14 @@ impl AppWindow {
                             if metrics_update.corrupt_files_count >= 0 {
                                 self.state.metrics.corrupt_files_count =
                                     metrics_update.corrupt_files_count;
+                                self.state
+                                    .metrics
+                                    .stability_diagnostics
+                                    .corrupt_file_paths = metrics_update.corrupt_file_paths;
+                                self.state
+                                    .metrics
+                                    .stability_diagnostics
+                                    .integrity_scanner_version = INTEGRITY_SCANNER_VERSION;
                             }
                             self.state
                                 .session_hw
@@ -947,9 +1045,12 @@ impl AppWindow {
                                     actual_sec: (metrics_update.actual_sec * 100.0).round() / 100.0,
                                     abs_error_sec: (abs_err * 100.0).round() / 100.0,
                                     rel_error_pct: (rel_err_pct * 10.0).round() / 10.0,
+                                    selected_tasks: metrics_update.selected_tasks,
+                                    total_profile_tasks: metrics_update.total_profile_tasks,
                                 });
                             }
 
+                            self.state.refresh_health_evaluation();
                             if !self.state.simulation_mode {
                                 let _ = save_metrics(
                                     &self.state.paths.metrics_path,
@@ -957,7 +1058,10 @@ impl AppWindow {
                                     lang,
                                 );
                             }
-                            self.state.refresh_health_evaluation();
+                            // Si se ejecutó T11 (`lodctr /r`), reabrimos automáticamente PDH/IOCTL en telemetría
+                            if metrics_update.ran_t11_counters {
+                                self.reinit_telemetry_counters_now();
+                            }
 
                             if had_errors {
                                 self.state.run_state = RunVisualState::Error;
@@ -1331,7 +1435,7 @@ impl AppWindow {
                 self.invalidate();
             }
             HitId::BtnRefresh => {
-                self.trigger_telemetry_now();
+                self.reinit_telemetry_counters_now();
                 self.spawn_hw_probe(HwProbeMode::Manual);
             }
             HitId::BtnOptions => {

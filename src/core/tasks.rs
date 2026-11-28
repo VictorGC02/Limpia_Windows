@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 
 use crate::core::cleaner::{
     clean_directories_parallel_with_progress, clean_matching_files_parallel,
-    scan_personal_files_parallel,
+    default_personal_scan_roots, scan_personal_files_parallel,
 };
 use crate::core::safety::SafeWhitelist;
 use crate::eta::{format_eta_vs_actual_line, MIN_STAGE_SEC};
@@ -37,11 +37,13 @@ use crate::hardware::telemetry::{
     SpecsThermalContext, SystemSpecs,
 };
 use crate::i18n::{
-    fmt_timeout_msg, log_level_tag, profile_short, Language, LogMessage, StageId,
+    corrupt_reason_label, fmt_custom_profile_label, fmt_timeout_msg, log_level_tag, profile_short,
+    Language, LogMessage, StageId,
 };
 use crate::metrics::{
     current_time_hms, current_timestamp_compact, current_timestamp_display, current_timestamp_iso,
-    AppPaths, OperationalWarnCode, OperationalWarningRecord,
+    deduplicate_and_rotate_reg_backup, AppPaths, OperationalWarnCode, OperationalWarningRecord,
+    PersistedCorruptFile, RegBackupOutcome, MAX_PERSISTED_CORRUPT_PATHS, MAX_REG_BACKUPS_KEEP,
 };
 use crate::APP_VERSION;
 
@@ -166,6 +168,7 @@ pub struct JobConfig {
     pub cpu_load_pct: f32,
     pub initial_eta_sec: f64,
     pub thermal_ctx: SpecsThermalContext,
+    pub integrity_exclude_dirs: Vec<String>,
     pub lang: Language,
     pub paths: AppPaths,
 }
@@ -175,6 +178,8 @@ pub struct RunMetricsUpdate {
     pub timestamp: String,
     pub mode: String,
     pub profile_label: String,
+    pub selected_tasks: Option<usize>,
+    pub total_profile_tasks: Option<usize>,
     pub initial_eta_sec: f64,
     pub actual_sec: f64,
     pub errors: i32,
@@ -182,6 +187,8 @@ pub struct RunMetricsUpdate {
     pub dirty_ntfs_volumes: Vec<String>,
     pub firewall_service_ok: Option<bool>,
     pub corrupt_files_count: i32,
+    pub corrupt_file_paths: Vec<PersistedCorruptFile>,
+    pub ran_t11_counters: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +629,23 @@ fn save_journal_entries(path: &Path, new_entries: &[JournalEntry]) {
 }
 
 /// Punto de entrada del hilo de trabajo en segundo plano.
+/// Devuelve la etiqueta honesta del perfil ejecutado (`Básico`/`Estándar`/`Profundo` si coincide
+/// exactamente con el perfil completo, o `Personalizado (N/12)` / `Custom (N/12)` si es un subconjunto).
+pub fn resolve_maintenance_profile_label(
+    lang: Language,
+    profile: Profile,
+    tasks: &[bool; 12],
+) -> (String, bool, usize) {
+    let selected = tasks.iter().filter(|&&b| b).count();
+    let is_custom = *tasks != profile.default_tasks();
+    let label = if is_custom {
+        fmt_custom_profile_label(lang, selected, 12)
+    } else {
+        profile_short(lang, profile).to_string()
+    };
+    (label, is_custom, selected)
+}
+
 pub fn execute_job(
     cfg: JobConfig,
     tx: Sender<WorkerEvent>,
@@ -632,7 +656,9 @@ pub fn execute_job(
     let _priority_guard = ProcessPriorityGuard::acquire(background_mode.load(Ordering::Relaxed));
     let is_admin = is_process_elevated();
     let profile_name = match &cfg.kind {
-        JobKind::Maintenance { profile, .. } => profile_short(cfg.lang, *profile).to_string(),
+        JobKind::Maintenance { profile, tasks } => {
+            resolve_maintenance_profile_label(cfg.lang, *profile, tasks).0
+        }
         JobKind::GeneralOpt => {
             if cfg.lang == Language::En {
                 "GeneralOptimization".to_string()
@@ -685,21 +711,34 @@ fn cancelled_outcome(ctx: &mut RunContext<'_>) -> RunOutcome {
 
 fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]) -> RunOutcome {
     let en = ctx.en();
-    let total_steps = tasks.iter().filter(|&&b| b).count();
+    let (resolved_label, is_custom, total_steps) =
+        resolve_maintenance_profile_label(ctx.cfg.lang, profile, &tasks);
     let mut step_cursor: usize = 0;
 
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::MaintenanceStart {
-            version: APP_VERSION,
-            profile,
-            simulation: ctx.cfg.simulation_mode,
-        },
-    );
+    if is_custom {
+        ctx.log(
+            LogLevel::Section,
+            LogMessage::MaintenanceStartCustom {
+                version: APP_VERSION,
+                profile_label: resolved_label.clone(),
+                simulation: ctx.cfg.simulation_mode,
+            },
+        );
+    } else {
+        ctx.log(
+            LogLevel::Section,
+            LogMessage::MaintenanceStart {
+                version: APP_VERSION,
+                profile,
+                simulation: ctx.cfg.simulation_mode,
+            },
+        );
+    }
 
     let mut smart_lines: Vec<String> = Vec::new();
     let mut primary_ssd: Option<DiskSmartSummary> = None;
-    let mut corrupt_count: i32 = 0;
+    let mut corrupt_count: i32 = -1;
+    let mut corrupt_paths: Vec<PersistedCorruptFile> = Vec::new();
 
     let status_sim = if en { "SIMULATED" } else { "SIMULADO" };
     let status_skip = if en { "SKIPPED" } else { "OMITIDO" };
@@ -1304,19 +1343,25 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             ctx.log(LogLevel::Info, LogMessage::T07Sim);
             ctx.add_result("07_Registry_Backup", status_sim, "FirewallPolicy", ".reg");
         } else if ctx.is_admin {
+            let ts_tag = current_timestamp_compact();
             let reg_bak = ctx
                 .cfg
                 .paths
                 .logs_dir
-                .join(format!("Backup_Reg_{}.reg", current_timestamp_compact()));
+                .join(format!("Backup_Reg_{ts_tag}.reg"));
+            let reg_tmp = ctx
+                .cfg
+                .paths
+                .logs_dir
+                .join(format!("Backup_Reg_{ts_tag}.reg.tmp"));
             let reg_exe = sys_tool("reg.exe");
-            let bak_str = reg_bak.to_string_lossy().to_string();
+            let tmp_str = reg_tmp.to_string_lossy().to_string();
             match run_child_tool(
                 &reg_exe,
                 &[
                     "export",
                     "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy",
-                    &bak_str,
+                    &tmp_str,
                     "/y",
                 ],
                 30,
@@ -1326,16 +1371,57 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ctx.background_mode,
                 ctx.cfg.lang,
             ) {
-                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
+                ChildOutcome::Cancelled => {
+                    let _ = fs::remove_file(&reg_tmp);
+                    return cancelled_outcome(ctx);
+                }
                 ChildOutcome::Exited { code: 0, .. }
-                    if reg_bak.is_file()
-                        && fs::metadata(&reg_bak).map(|m| m.len() > 0).unwrap_or(false) =>
+                    if reg_tmp.is_file()
+                        && fs::metadata(&reg_tmp).map(|m| m.len() > 0).unwrap_or(false) =>
                 {
-                    let _ = crate::metrics::smart_purge_artifacts(&ctx.cfg.paths.logs_dir);
-                    ctx.log(LogLevel::Ok, LogMessage::T07Ok);
-                    ctx.add_result("07_Registry_Backup", "OK", "FirewallPolicy (.reg)", ".reg");
+                    match deduplicate_and_rotate_reg_backup(
+                        &ctx.cfg.paths.logs_dir,
+                        &reg_tmp,
+                        &reg_bak,
+                        MAX_REG_BACKUPS_KEEP,
+                    ) {
+                        Ok(RegBackupOutcome::UnchangedDuplicate) => {
+                            ctx.log(LogLevel::Ok, LogMessage::T07AlreadyUpToDate);
+                            ctx.add_result(
+                                "07_Registry_Backup",
+                                "OK",
+                                if en {
+                                    "FirewallPolicy (unchanged)"
+                                } else {
+                                    "FirewallPolicy (sin cambios)"
+                                },
+                                ".reg",
+                            );
+                        }
+                        Ok(RegBackupOutcome::SavedNew { .. }) => {
+                            ctx.log(LogLevel::Ok, LogMessage::T07Ok);
+                            ctx.add_result(
+                                "07_Registry_Backup",
+                                "OK",
+                                "FirewallPolicy (.reg)",
+                                ".reg",
+                            );
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&reg_tmp);
+                            let err = e.to_string();
+                            ctx.log(LogLevel::Warn, LogMessage::T07WarnErr { err: err.clone() });
+                            ctx.push_operational_warning(
+                                OperationalWarnCode::T07RegBackupWarn,
+                                "T07",
+                                err.clone(),
+                            );
+                            ctx.add_result("07_Registry_Backup", "WARN", &err, ".reg");
+                        }
+                    }
                 }
                 ChildOutcome::Exited { code, .. } => {
+                    let _ = fs::remove_file(&reg_tmp);
                     ctx.log(LogLevel::Warn, LogMessage::T07WarnCode { code });
                     ctx.push_operational_warning(
                         OperationalWarnCode::T07RegBackupWarn,
@@ -1350,6 +1436,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     );
                 }
                 ChildOutcome::Failed(e) => {
+                    let _ = fs::remove_file(&reg_tmp);
                     ctx.log(LogLevel::Warn, LogMessage::T07WarnErr { err: e.clone() });
                     ctx.push_operational_warning(
                         OperationalWarnCode::T07RegBackupWarn,
@@ -1798,16 +1885,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 total_steps,
             },
         );
-        let mut user_dirs = Vec::new();
-        if let Ok(profile_dir) = std::env::var("USERPROFILE") {
-            let p = PathBuf::from(profile_dir);
-            for sub in ["Documents", "Desktop", "Pictures", "Downloads"] {
-                let d = p.join(sub);
-                if d.is_dir() {
-                    user_dirs.push(d);
-                }
-            }
-        }
+        let scan_roots = default_personal_scan_roots();
         let tx_scan = ctx.tx.clone();
         let cb_scan = move |f: f64| {
             let _ = tx_scan.send(WorkerEvent::StageSubProgress {
@@ -1817,7 +1895,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             });
         };
         let summary = scan_personal_files_parallel(
-            &user_dirs,
+            &scan_roots,
+            &ctx.cfg.integrity_exclude_dirs,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
@@ -1827,6 +1906,16 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             return cancelled_outcome(ctx);
         }
         corrupt_count = summary.corrupt_files.len() as i32;
+        corrupt_paths = summary
+            .corrupt_files
+            .iter()
+            .take(MAX_PERSISTED_CORRUPT_PATHS)
+            .map(|c| PersistedCorruptFile {
+                path: c.path.display().to_string(),
+                reason_code: c.reason.as_code().to_string(),
+                reason_detail: corrupt_reason_label(ctx.cfg.lang, c.reason).to_string(),
+            })
+            .collect();
         for c in summary.corrupt_files.iter().take(25) {
             ctx.log(
                 LogLevel::Warn,
@@ -1850,7 +1939,17 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         ctx.add_result(
             "12_Personal_Integrity",
             if corrupt_count == 0 { "OK" } else { "WARN" },
-            &format!("{corrupt_count}/{}", summary.total_scanned),
+            &if en {
+                format!(
+                    "{corrupt_count}/{} (excluded dirs: {}, in-use skipped: {})",
+                    summary.total_scanned, summary.excluded_dirs, summary.skipped_locked
+                )
+            } else {
+                format!(
+                    "{corrupt_count}/{} (carpetas excluidas: {}, en uso omitidos: {})",
+                    summary.total_scanned, summary.excluded_dirs, summary.skipped_locked
+                )
+            },
             if en { "Read-only" } else { "Solo lectura" },
         );
         ctx.complete_stage(StageId::T12, st);
@@ -1916,7 +2015,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         current_timestamp_display(),
         if en { "Duration" } else { "Duración" },
         if en { "Profile" } else { "Perfil" },
-        profile_short(ctx.cfg.lang, profile)
+        resolved_label
     ));
     report.push_str(&format!("{eta_vs_actual}\r\n"));
     report.push_str(&format!("{}: {}\r\n", if en { "OS" } else { "SO" }, specs.os_line));
@@ -2000,7 +2099,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             } else {
                 if en { "Standard" } else { "Estándar" }.to_string()
             },
-            profile_label: profile_short(ctx.cfg.lang, profile).to_string(),
+            profile_label: resolved_label,
+            selected_tasks: Some(total_steps),
+            total_profile_tasks: Some(12),
             initial_eta_sec: ctx.cfg.initial_eta_sec,
             actual_sec,
             errors: ctx.error_count,
@@ -2008,6 +2109,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             dirty_ntfs_volumes: ctx.dirty_ntfs_volumes.clone(),
             firewall_service_ok: ctx.firewall_service_ok,
             corrupt_files_count: corrupt_count,
+            corrupt_file_paths: corrupt_paths,
+            ran_t11_counters: tasks[10] && !ctx.cfg.simulation_mode && ctx.is_admin,
         }),
         primary_ssd: Box::new(primary_ssd),
         specs: Box::new(specs),
@@ -2339,6 +2442,8 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
                 if en { "Standard" } else { "Estándar" }.to_string()
             },
             profile_label: ctx.profile_name.clone(),
+            selected_tasks: Some(4),
+            total_profile_tasks: Some(4),
             initial_eta_sec: ctx.cfg.initial_eta_sec,
             actual_sec,
             errors: ctx.error_count,
@@ -2346,6 +2451,8 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
             dirty_ntfs_volumes: Vec::new(),
             firewall_service_ok: None,
             corrupt_files_count: -1,
+            corrupt_file_paths: Vec::new(),
+            ran_t11_counters: false,
         }),
         primary_ssd: Box::new(primary_ssd),
         specs: Box::new(specs),
@@ -2431,5 +2538,41 @@ mod tests {
         }
 
         assert!(!requires_risk_confirmation(Profile::Profundo, &deep, true));
+    }
+
+    #[test]
+    fn custom_partial_task_selection_labels_honestly_in_es_and_en() {
+        let deep_all = Profile::Profundo.default_tasks();
+        let std_all = Profile::Estandar.default_tasks();
+        let basic_all = Profile::Basico.default_tasks();
+
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::Es, Profile::Profundo, &deep_all),
+            ("Profundo".to_string(), false, 12)
+        );
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::En, Profile::Profundo, &deep_all),
+            ("Deep".to_string(), false, 12)
+        );
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::Es, Profile::Estandar, &std_all),
+            ("Estándar".to_string(), false, 7)
+        );
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::En, Profile::Basico, &basic_all),
+            ("Basic".to_string(), false, 2)
+        );
+
+        // Solo T12 marcada bajo Profundo o Estándar -> jamás debe etiquetarse como "Profundo"/"Estándar"
+        let mut only_t12 = [false; 12];
+        only_t12[11] = true;
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::Es, Profile::Profundo, &only_t12),
+            ("Personalizado (1/12)".to_string(), true, 1)
+        );
+        assert_eq!(
+            resolve_maintenance_profile_label(Language::En, Profile::Estandar, &only_t12),
+            ("Custom (1/12)".to_string(), true, 1)
+        );
     }
 }
