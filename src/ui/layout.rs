@@ -1,6 +1,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
-use crate::ui::state::{should_show_safe_close_notice, AppState, HitId};
+use crate::i18n::{action_guide_content, tr};
+use crate::ui::state::{should_show_safe_close_notice, ActionFlyoutKind, AppState, HitId};
 
 #[inline]
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -74,27 +75,33 @@ pub struct Layout {
     pub viewport_h: f32,
     pub content_total_h: f32,
 
-    // Scrollbar principal integrada con el tema
     pub page_scrollbar_track: RectF,
     pub page_scrollbar_thumb: RectF,
 
-    // Tarjeta 1: Cabecera + Monitores de Hardware + Especificaciones desplegables
+    // Tarjeta 1: Cabecera + Título "Información del sistema" + 5 Monitores + Especificaciones
     pub header_card: RectF,
     pub title_rect: RectF,
     pub state_pill_rect: RectF,
+    pub health_menu_btn: RectF,
     pub btn_refresh: RectF,
     pub btn_options: RectF,
+    pub sysinfo_header: RectF,
     pub hw_tiles: [RectF; 5],
+    pub cpu_warn_btn: RectF,
+    pub ram_warn_btn: RectF,
+    pub gpu_warn_btn: RectF,
+    pub ssd_alert_btn: RectF,
     pub ssd_quick_btn: RectF,
     pub btn_toggle_specs: RectF,
     pub specs_panel: RectF,
 
-    // Tarjeta 1B: Opciones para desarrolladores (oculta por defecto)
+    // Tarjeta 1B: Opciones para desarrolladores
     pub dev_card: RectF,
     pub dev_header: RectF,
     pub dev_close: RectF,
     pub dev_chk_sim: RectF,
     pub dev_chk_verbose: RectF,
+    pub dev_chk_no_pawnio: RectF,
     pub dev_btn_logs: RectF,
     pub dev_btn_smart: RectF,
     pub dev_btn_export: RectF,
@@ -113,15 +120,16 @@ pub struct Layout {
     pub task_col2_hdr: RectF,
     pub task_checks: [RectF; 12],
 
-    // Tarjeta 3: Registro de actividad (colapsado por defecto, 100% opaco)
+    // Tarjeta 3: Registro de actividad
     pub log_card: RectF,
     pub btn_toggle_log: RectF,
     pub activity_pill: RectF,
+    pub op_warn_menu_btn: RectF,
     pub log_viewport: RectF,
     pub log_scrollbar_track: RectF,
     pub log_scrollbar_thumb: RectF,
 
-    // Zona inferior: Progreso, Botonera (+ Segundo plano / Aviso tras finalizar) y Barra de estado
+    // Zona inferior: Progreso, Botonera y Barra de estado
     pub progress_bar: RectF,
     pub btn_background: RectF,
     pub safe_close_pill: RectF,
@@ -132,6 +140,15 @@ pub struct Layout {
     // Overlays (mismo HWND Direct2D, estrictamente opacos)
     pub dropdown_popup: RectF,
     pub dropdown_items: [RectF; 3],
+
+    // Flyout accionable (⋮) con scroll propio
+    pub action_flyout: RectF,
+    pub action_flyout_opens_upward: bool,
+    pub action_flyout_close: RectF,
+    pub action_flyout_viewport: RectF,
+    pub action_flyout_scrollbar_track: RectF,
+    pub action_flyout_scrollbar_thumb: RectF,
+    pub action_flyout_content_h: f32,
 
     pub options_modal: RectF,
     pub options_close: RectF,
@@ -146,6 +163,7 @@ pub struct Layout {
     pub opt_btn_purge_logs: RectF,
     pub opt_btn_export_diag: RectF,
     pub opt_btn_devtools: RectF,
+    pub opt_btn_install_pawnio: RectF,
     pub opt_btn_changelog: RectF,
 
     pub changelog_modal: RectF,
@@ -159,7 +177,102 @@ pub struct Layout {
     pub confirm_btn_ok: RectF,
     pub confirm_btn_cancel: RectF,
 
+    pub pawnio_modal: RectF,
+    pub pawnio_close: RectF,
+    pub pawnio_chk_dismiss: RectF,
+    pub pawnio_btn_later: RectF,
+    pub pawnio_btn_install: RectF,
+
     pub hits: Vec<HitTarget>,
+}
+
+/// Estima de forma conservadora cuántas líneas ocupa un texto al ajustarse (`word wrap`) en DirectWrite.
+pub fn estimate_wrapped_lines(text: &str, width_dip: f32, avg_char_dip: f32) -> usize {
+    if text.is_empty() {
+        return 1;
+    }
+    let chars_per_line = ((width_dip / avg_char_dip.max(4.0)).floor() as usize).max(14);
+    let mut lines = 0usize;
+    for para in text.split('\n') {
+        let mut cur = 0usize;
+        let mut para_lines = 1usize;
+        for word in para.split_whitespace() {
+            let wlen = word.chars().count();
+            if cur == 0 {
+                if wlen > chars_per_line {
+                    para_lines += wlen / chars_per_line;
+                    cur = wlen % chars_per_line;
+                } else {
+                    cur = wlen;
+                }
+            } else if cur + 1 + wlen <= chars_per_line {
+                cur += 1 + wlen;
+            } else {
+                para_lines += 1;
+                if wlen > chars_per_line {
+                    para_lines += wlen / chars_per_line;
+                    cur = wlen % chars_per_line;
+                } else {
+                    cur = wlen;
+                }
+            }
+        }
+        lines += para_lines;
+    }
+    lines.max(1)
+}
+
+#[derive(Debug, Clone)]
+pub struct FlyoutCardMetrics {
+    pub title_h: f32,
+    pub trace_h: f32,
+    pub summary_h: f32,
+    pub step_heights: Vec<f32>,
+    pub total_h: f32,
+}
+
+/// Calcula alturas exactas (con margen seguro) para que ningún título, traza, resumen o paso se corte en el flyout `⋮`.
+pub fn measure_flyout_card(
+    title: &str,
+    trace_line: &str,
+    summary: &str,
+    steps: &[&str],
+    card_w: f32,
+) -> FlyoutCardMetrics {
+    let title_w = (card_w - 114.0).max(80.0);
+    let body_w = (card_w - 22.0).max(100.0);
+    let step_w = (card_w - 26.0).max(100.0);
+
+    let title_lines = estimate_wrapped_lines(title, title_w, 7.1);
+    let title_h = ((title_lines as f32) * 18.5).max(22.0);
+
+    let trace_lines = estimate_wrapped_lines(trace_line, body_w, 6.4);
+    let trace_h = (trace_lines as f32) * 16.5;
+
+    let summary_lines = estimate_wrapped_lines(summary, body_w, 6.4);
+    let summary_h = (summary_lines as f32) * 17.0;
+
+    let step_heights: Vec<f32> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, st)| {
+            let numbered = format!("{}. {st}", i + 1);
+            let ln = estimate_wrapped_lines(&numbered, step_w, 6.4);
+            (ln as f32) * 17.0 + 4.0
+        })
+        .collect();
+
+    let steps_sum: f32 = step_heights.iter().sum();
+    // top(9) + title + gap(6) + trace + gap(5) + summary + gap(6) + steps_hdr(18) + gap(3) + steps + bottom(10)
+    let total_h = 9.0 + title_h + 6.0 + trace_h + 5.0 + summary_h + 6.0 + 18.0 + 3.0 + steps_sum + 10.0;
+
+    FlyoutCardMetrics {
+        title_h,
+        trace_h,
+        summary_h,
+        step_heights,
+        total_h,
+    }
 }
 
 impl Layout {
@@ -180,7 +293,7 @@ impl Layout {
         let mut y = pad_top - state.page_scroll_y;
 
         // ====================================================================
-        // 1. TARJETA CABECERA: Título, estado, [↻][⚙], 5 monitores, Specs
+        // 1. TARJETA CABECERA: Título, estado (+ ⋮ si != Óptimo), [↻][⚙], 5 monitores, Specs
         // ====================================================================
         let hdr_top = y;
         let inner_x = x0 + card_pad;
@@ -204,14 +317,20 @@ impl Layout {
 
         l.title_rect = RectF::new(inner_x, cy + 2.0, 200.0, 34.0);
         l.state_pill_rect = RectF::new(l.title_rect.right() + 10.0, cy + 7.0, 128.0, 26.0);
+        if state.has_health_menu() {
+            l.health_menu_btn = RectF::new(l.state_pill_rect.right() + 6.0, cy + 7.0, 26.0, 26.0);
+        }
 
-        cy += 52.0;
+        cy += 48.0;
 
-        // Bloque unificado de 5 monitores de hardware (CPU, RAM, Disco, GPU, Salud del disco + ↻)
+        // Título del apartado "Información del sistema"
+        l.sysinfo_header = RectF::new(inner_x, cy, inner_w, 20.0);
+        cy += 24.0;
+
         let tile_gap = 10.0;
         if inner_w >= 760.0 {
             let tile_w = (inner_w - tile_gap * 4.0) / 5.0;
-            let tile_h = 76.0;
+            let tile_h = 112.0;
             for (i, tile) in l.hw_tiles.iter_mut().enumerate() {
                 *tile = RectF::new(
                     inner_x + (i as f32) * (tile_w + tile_gap),
@@ -222,7 +341,7 @@ impl Layout {
             }
             cy += tile_h + 12.0;
         } else {
-            let tile_h = 74.0;
+            let tile_h = 110.0;
             let w3 = (inner_w - tile_gap * 2.0) / 3.0;
             for (i, tile) in l.hw_tiles.iter_mut().enumerate().take(3) {
                 *tile = RectF::new(inner_x + (i as f32) * (w3 + tile_gap), cy, w3, tile_h);
@@ -234,15 +353,29 @@ impl Layout {
             cy = row2_y + tile_h + 12.0;
         }
 
-        // Botón rápido ↻ integrado dentro de la tarjeta Salud del disco (tile 4) — hit-testing aislado
+        // Botones aislados `⋮` en tarjetas con alerta térmica / SMART + botón `↻` de disco
+        if state.has_cpu_temp_alert() {
+            let t = l.hw_tiles[0];
+            l.cpu_warn_btn = RectF::new(t.right() - 28.0, t.y + 6.0, 22.0, 22.0);
+        }
+        if state.has_ram_temp_alert() {
+            let t = l.hw_tiles[1];
+            l.ram_warn_btn = RectF::new(t.right() - 28.0, t.y + 6.0, 22.0, 22.0);
+        }
+        if state.has_gpu_temp_alert() {
+            let t = l.hw_tiles[3];
+            l.gpu_warn_btn = RectF::new(t.right() - 28.0, t.y + 6.0, 22.0, 22.0);
+        }
         let ssd_t = l.hw_tiles[4];
         l.ssd_quick_btn = RectF::new(ssd_t.right() - 32.0, ssd_t.y + 7.0, 25.0, 25.0);
+        if state.has_ssd_alert() {
+            l.ssd_alert_btn = RectF::new(l.ssd_quick_btn.x - 26.0, ssd_t.y + 7.0, 22.0, 25.0);
+        }
 
-        // Barra desplegable de Especificaciones del sistema (animada con curva ease-out)
         l.btn_toggle_specs = RectF::new(inner_x, cy, inner_w, 36.0);
         cy += 36.0;
-        if state.specs_anim > 0.005 {
-            let e = ease_out_cubic(state.specs_anim);
+        if state.specs_tr.is_visible() {
+            let e = state.specs_tr.eased(state.specs_expanded);
             let gap_s = 10.0 * e;
             let specs_h = 158.0 * e;
             cy += gap_s;
@@ -254,10 +387,10 @@ impl Layout {
         y = l.header_card.bottom() + gap;
 
         // ====================================================================
-        // 1B. PANEL OCULTO: OPCIONES PARA DESARROLLADORES (animado)
+        // 1B. PANEL OCULTO: OPCIONES PARA DESARROLLADORES (Fluent 2 Motion)
         // ====================================================================
-        if state.dev_anim > 0.005 {
-            let e = ease_out_cubic(state.dev_anim);
+        if state.dev_tr.is_visible() {
+            let e = state.dev_tr.eased(state.dev_tools_open);
             let dev_top = y;
             let full_dev_h = 148.0;
             let cur_dev_h = full_dev_h * e;
@@ -266,8 +399,10 @@ impl Layout {
             l.dev_close = RectF::new(inner_x + inner_w - 30.0, dy - 2.0, 30.0, 28.0);
             dy += 34.0;
 
-            l.dev_chk_sim = RectF::new(inner_x, dy, 230.0, 28.0);
-            l.dev_chk_verbose = RectF::new(inner_x + 246.0, dy, 220.0, 28.0);
+            let chk_w = ((inner_w - 24.0) / 3.0).max(160.0);
+            l.dev_chk_sim = RectF::new(inner_x, dy, chk_w, 28.0);
+            l.dev_chk_verbose = RectF::new(inner_x + chk_w + 12.0, dy, chk_w, 28.0);
+            l.dev_chk_no_pawnio = RectF::new(inner_x + (chk_w + 12.0) * 2.0, dy, chk_w, 28.0);
             dy += 36.0;
 
             let bw = (inner_w - 30.0) / 4.0;
@@ -301,8 +436,8 @@ impl Layout {
         l.btn_toggle_tasks = RectF::new(inner_x, py, inner_w, 36.0);
         py += 36.0;
 
-        if state.tasks_anim > 0.005 {
-            let e = ease_out_cubic(state.tasks_anim);
+        if state.tasks_tr.is_visible() {
+            let e = state.tasks_tr.eased(state.tasks_expanded);
             let full_tasks_h = 212.0;
             let cur_tasks_h = full_tasks_h * e;
             py += 12.0 * e;
@@ -327,7 +462,7 @@ impl Layout {
         y = l.profile_card.bottom() + gap;
 
         // ====================================================================
-        // 3. TARJETA REGISTRO DE ACTIVIDAD (Colapsada por defecto, 100% opaca)
+        // 3. TARJETA REGISTRO DE ACTIVIDAD (+ ⋮ en avisos operativos post-ejecución)
         // ====================================================================
         let log_top = y;
         let mut ly = log_top + 14.0;
@@ -335,10 +470,18 @@ impl Layout {
         l.btn_toggle_log = RectF::new(inner_x, ly, toggle_w, 36.0);
         let pill_x = l.btn_toggle_log.right() + 12.0;
         l.activity_pill = RectF::new(pill_x, ly, (inner_x + inner_w - pill_x).max(160.0), 36.0);
+        if state.has_operational_warnings() && !state.is_running() {
+            l.op_warn_menu_btn = RectF::new(
+                l.activity_pill.right() - 32.0,
+                l.activity_pill.y + 5.0,
+                26.0,
+                26.0,
+            );
+        }
         ly += 36.0;
 
-        if state.log_anim > 0.005 {
-            let e = ease_out_cubic(state.log_anim);
+        if state.log_tr.is_visible() {
+            let e = state.log_tr.eased(state.log_expanded);
             ly += 12.0 * e;
             let log_h = 230.0 * e;
             l.log_viewport = RectF::new(inner_x, ly, inner_w, log_h);
@@ -390,7 +533,6 @@ impl Layout {
         let bottom_unscrolled = (l.status_bar.bottom() + state.page_scroll_y) + pad_top;
         l.content_total_h = bottom_unscrolled;
 
-        // Scrollbar principal integrada con el tema
         if l.content_total_h > l.viewport_h + 1.0 {
             let track_w = 7.0;
             let track_x = l.viewport_w - 13.0;
@@ -406,9 +548,9 @@ impl Layout {
         }
 
         // ====================================================================
-        // 5. OVERLAYS (Perfil, Opciones, Visor de cambios, Confirmación de riesgo)
+        // 5. OVERLAYS (Perfil, Flyout ⋮, Opciones, Novedades, Confirmación, PawnIO)
         // ====================================================================
-        if state.profile_dropdown_open || state.dropdown_anim > 0.005 {
+        if state.profile_dropdown_open || state.dropdown_tr.is_visible() {
             let item_h = 36.0;
             let pop_h = item_h * 3.0 + 10.0;
             l.dropdown_popup = RectF::new(
@@ -427,9 +569,123 @@ impl Layout {
             }
         }
 
-        if state.options_open || state.options_anim > 0.005 {
+        // Flyout accionable (⋮) Direct2D 100 % opaco con scroll propio
+        if state.active_flyout.is_some() || state.flyout_tr.is_visible() {
+            let kind = state.active_flyout.unwrap_or(state.last_flyout_kind);
+            let anchor = match kind {
+                ActionFlyoutKind::Health => {
+                    if l.health_menu_btn.w > 0.0 {
+                        l.health_menu_btn
+                    } else {
+                        l.state_pill_rect
+                    }
+                }
+                ActionFlyoutKind::OperationalWarnings => {
+                    if l.op_warn_menu_btn.w > 0.0 {
+                        l.op_warn_menu_btn
+                    } else {
+                        l.activity_pill
+                    }
+                }
+                ActionFlyoutKind::CpuTemp => {
+                    if l.cpu_warn_btn.w > 0.0 {
+                        l.cpu_warn_btn
+                    } else {
+                        l.hw_tiles[0]
+                    }
+                }
+                ActionFlyoutKind::RamTemp => {
+                    if l.ram_warn_btn.w > 0.0 {
+                        l.ram_warn_btn
+                    } else {
+                        l.hw_tiles[1]
+                    }
+                }
+                ActionFlyoutKind::GpuTemp => {
+                    if l.gpu_warn_btn.w > 0.0 {
+                        l.gpu_warn_btn
+                    } else {
+                        l.hw_tiles[3]
+                    }
+                }
+                ActionFlyoutKind::SsdAlert => {
+                    if l.ssd_alert_btn.w > 0.0 {
+                        l.ssd_alert_btn
+                    } else {
+                        l.hw_tiles[4]
+                    }
+                }
+            };
+
+            let items = state.active_flyout_items();
+            let lang = state.lang();
+            let s_loc = tr(lang);
+            let fw = 540.0_f32.min(l.viewport_w - 32.0);
+            let max_fh = (l.viewport_h - 44.0).min(490.0);
+            let inner_card_w = (fw - 54.0).max(160.0);
+            let content_h: f32 = if items.is_empty() {
+                54.0
+            } else {
+                items
+                    .iter()
+                    .map(|it| {
+                        let guide = action_guide_content(lang, it.guide);
+                        let trace_line = format!("{} {}", s_loc.flyout_trace_prefix, it.traceability);
+                        measure_flyout_card(
+                            guide.title,
+                            &trace_line,
+                            guide.summary,
+                            guide.steps,
+                            inner_card_w,
+                        )
+                        .total_h
+                            + 10.0
+                    })
+                    .sum::<f32>()
+                    + 8.0
+            };
+            l.action_flyout_content_h = content_h;
+
+            let fh = (58.0 + content_h + 12.0).clamp(136.0, max_fh);
+
+            let fx = (anchor.x - 18.0).clamp(16.0, (l.viewport_w - fw - 16.0).max(16.0));
+            let below_y = anchor.bottom() + 8.0;
+            let (fy, upward) = if below_y + fh <= l.viewport_h - 14.0 {
+                (below_y, false)
+            } else {
+                let above_y = (anchor.y - fh - 8.0).max(14.0);
+                (above_y, true)
+            };
+
+            l.action_flyout = RectF::new(fx, fy, fw, fh);
+            l.action_flyout_opens_upward = upward;
+            l.action_flyout_close = RectF::new(fx + fw - 40.0, fy + 12.0, 28.0, 28.0);
+            let vp_y = fy + 50.0;
+            let vp_h = (fh - 62.0).max(60.0);
+            l.action_flyout_viewport = RectF::new(fx + 14.0, vp_y, fw - 28.0, vp_h);
+            l.action_flyout_scrollbar_track = RectF::new(
+                l.action_flyout_viewport.right() - 9.0,
+                vp_y + 4.0,
+                6.0,
+                vp_h - 8.0,
+            );
+            if content_h > vp_h + 0.5 {
+                let ratio = (vp_h / content_h).clamp(0.14, 1.0);
+                let thumb_h = (l.action_flyout_scrollbar_track.h * ratio).max(26.0);
+                let max_s = (content_h - vp_h).max(1.0);
+                let frac = (state.flyout_scroll_y / max_s).clamp(0.0, 1.0);
+                let thumb_y = l.action_flyout_scrollbar_track.y
+                    + (l.action_flyout_scrollbar_track.h - thumb_h) * frac;
+                l.action_flyout_scrollbar_thumb =
+                    RectF::new(l.action_flyout_scrollbar_track.x, thumb_y, 6.0, thumb_h);
+            }
+        }
+
+        if state.options_open || state.options_tr.is_visible() {
+            let show_pawnio_btn = !state.telemetry.pawnio_available;
             let mw = 496.0_f32.min(l.viewport_w - 40.0);
-            let mh = 492.0_f32.min(l.viewport_h - 32.0);
+            let base_mh = if show_pawnio_btn { 536.0_f32 } else { 492.0_f32 };
+            let mh = base_mh.min(l.viewport_h - 32.0);
             let mx = (l.viewport_w - mw) * 0.5;
             let my = (l.viewport_h - mh) * 0.5;
             l.options_modal = RectF::new(mx, my, mw, mh);
@@ -464,11 +720,15 @@ impl Layout {
             oy += 44.0;
             l.opt_btn_export_diag = RectF::new(ox, oy, half, 36.0);
             l.opt_btn_devtools = RectF::new(ox + half + 10.0, oy, half, 36.0);
-            oy += 46.0;
+            oy += 44.0;
+            if show_pawnio_btn {
+                l.opt_btn_install_pawnio = RectF::new(ox, oy, ow, 36.0);
+                oy += 44.0;
+            }
             l.opt_btn_changelog = RectF::new(ox, oy, ow, 50.0);
         }
 
-        if state.changelog_open || state.changelog_anim > 0.005 {
+        if state.changelog_open || state.changelog_tr.is_visible() {
             let cw = 620.0_f32.min(l.viewport_w - 40.0);
             let ch = 530.0_f32.min(l.viewport_h - 40.0);
             let cx = (l.viewport_w - cw) * 0.5;
@@ -499,7 +759,7 @@ impl Layout {
             }
         }
 
-        if state.confirm_pending.is_some() || state.confirm_anim > 0.005 {
+        if state.confirm_pending.is_some() || state.confirm_tr.is_visible() {
             let cw = 464.0_f32.min(l.viewport_w - 40.0);
             let ch = 212.0;
             let cx = (l.viewport_w - cw) * 0.5;
@@ -508,6 +768,20 @@ impl Layout {
             l.confirm_btn_ok = RectF::new(cx + cw - 20.0 - 168.0, cy2 + ch - 56.0, 168.0, 38.0);
             l.confirm_btn_cancel =
                 RectF::new(l.confirm_btn_ok.x - 10.0 - 116.0, cy2 + ch - 56.0, 116.0, 38.0);
+        }
+
+        if state.pawnio_modal_open || state.pawnio_tr.is_visible() {
+            let pw = 512.0_f32.min(l.viewport_w - 40.0);
+            let ph = 296.0_f32.min(l.viewport_h - 40.0);
+            let px = (l.viewport_w - pw) * 0.5;
+            let py2 = (l.viewport_h - ph) * 0.5;
+            l.pawnio_modal = RectF::new(px, py2, pw, ph);
+            l.pawnio_close = RectF::new(px + pw - 44.0, py2 + 14.0, 28.0, 28.0);
+            l.pawnio_chk_dismiss = RectF::new(px + 22.0, py2 + ph - 96.0, pw - 44.0, 26.0);
+            l.pawnio_btn_install =
+                RectF::new(px + pw - 22.0 - 166.0, py2 + ph - 54.0, 166.0, 38.0);
+            l.pawnio_btn_later =
+                RectF::new(l.pawnio_btn_install.x - 10.0 - 118.0, py2 + ph - 54.0, 118.0, 38.0);
         }
 
         l.register_hits(state);
@@ -521,6 +795,19 @@ impl Layout {
             self.push_hit(HitId::ConfirmCardBody, self.confirm_modal);
             self.push_hit(
                 HitId::ConfirmScrim,
+                RectF::new(0.0, 0.0, self.viewport_w, self.viewport_h),
+            );
+            return;
+        }
+
+        if state.pawnio_modal_open {
+            self.push_hit(HitId::PawnIoClose, self.pawnio_close);
+            self.push_hit(HitId::PawnIoDismissChk, self.pawnio_chk_dismiss);
+            self.push_hit(HitId::PawnIoInstall, self.pawnio_btn_install);
+            self.push_hit(HitId::PawnIoLater, self.pawnio_btn_later);
+            self.push_hit(HitId::PawnIoCardBody, self.pawnio_modal);
+            self.push_hit(
+                HitId::PawnIoScrim,
                 RectF::new(0.0, 0.0, self.viewport_w, self.viewport_h),
             );
             return;
@@ -559,6 +846,7 @@ impl Layout {
             self.push_hit(HitId::OptPurgeLogs, self.opt_btn_purge_logs);
             self.push_hit(HitId::OptExportDiag, self.opt_btn_export_diag);
             self.push_hit(HitId::OptToggleDevTools, self.opt_btn_devtools);
+            self.push_hit(HitId::OptInstallPawnIo, self.opt_btn_install_pawnio);
             self.push_hit(HitId::OptViewChangelog, self.opt_btn_changelog);
             self.push_hit(HitId::OptionsCardBody, self.options_modal);
             self.push_hit(
@@ -568,7 +856,26 @@ impl Layout {
             return;
         }
 
-        // Scrollbar principal (prioridad alta para arrastre limpio)
+        if state.active_flyout.is_some() {
+            self.push_hit(HitId::ActionFlyoutClose, self.action_flyout_close);
+            if self.action_flyout_scrollbar_thumb.h > 0.0 {
+                self.push_hit(
+                    HitId::ActionFlyoutScrollThumb,
+                    self.action_flyout_scrollbar_thumb.expand(4.0, 2.0),
+                );
+                self.push_hit(
+                    HitId::ActionFlyoutScrollTrack,
+                    self.action_flyout_scrollbar_track.expand(4.0, 0.0),
+                );
+            }
+            self.push_hit(HitId::ActionFlyoutBody, self.action_flyout);
+            self.push_hit(
+                HitId::ActionFlyoutScrim,
+                RectF::new(0.0, 0.0, self.viewport_w, self.viewport_h),
+            );
+            return;
+        }
+
         if self.page_scrollbar_thumb.h > 0.0 {
             self.push_hit(
                 HitId::PageScrollThumb,
@@ -586,25 +893,31 @@ impl Layout {
             }
         }
 
+        self.push_hit(HitId::HealthActionMenu, self.health_menu_btn);
         self.push_hit(HitId::StatePill, self.state_pill_rect);
         self.push_hit(HitId::BtnRefresh, self.btn_refresh);
         self.push_hit(HitId::BtnOptions, self.btn_options);
 
-        // Tarjetas de sensores 0..3 (pasivas, solo borde suave en hover)
+        // Orden estricto de hijos `⋮` antes de las tarjetas contenedoras `HwTile(_)`
+        self.push_hit(HitId::CpuTempWarnMenu, self.cpu_warn_btn);
+        self.push_hit(HitId::RamTempWarnMenu, self.ram_warn_btn);
+        self.push_hit(HitId::GpuTempWarnMenu, self.gpu_warn_btn);
         for i in 0..4 {
             self.push_hit(HitId::HwTile(i), self.hw_tiles[i]);
         }
 
-        // Orden estricto de hijo específico -> contenedor padre para evitar resaltados cruzados
+        // Orden estricto de hijos (`↻`, `⋮`) antes de `SsdCard`
         self.push_hit(HitId::SsdQuickCheck, self.ssd_quick_btn);
+        self.push_hit(HitId::SsdAlertMenu, self.ssd_alert_btn);
         self.push_hit(HitId::SsdCard, self.hw_tiles[4]);
 
         self.push_hit(HitId::ToggleSpecs, self.btn_toggle_specs);
 
-        if state.dev_tools_open && state.dev_anim > 0.7 {
+        if state.dev_tools_open && state.dev_tr.progress > 0.7 {
             self.push_hit(HitId::DevClose, self.dev_close);
             self.push_hit(HitId::DevSimMode, self.dev_chk_sim);
             self.push_hit(HitId::DevVerbose, self.dev_chk_verbose);
+            self.push_hit(HitId::DevSimNoPawnIo, self.dev_chk_no_pawnio);
             self.push_hit(HitId::DevOpenLogs, self.dev_btn_logs);
             self.push_hit(HitId::DevForceSmart, self.dev_btn_smart);
             self.push_hit(HitId::DevExportDiag, self.dev_btn_export);
@@ -614,12 +927,13 @@ impl Layout {
         self.push_hit(HitId::ProfileDropdown, self.profile_dropdown);
         self.push_hit(HitId::BtnOptimize, self.btn_optimize);
         self.push_hit(HitId::ToggleTasks, self.btn_toggle_tasks);
-        if state.tasks_expanded && state.tasks_anim > 0.7 {
+        if state.tasks_expanded && state.tasks_tr.progress > 0.7 {
             for i in 0..12 {
                 self.push_hit(HitId::TaskCheck(i), self.task_checks[i]);
             }
         }
 
+        self.push_hit(HitId::OperationalWarnMenu, self.op_warn_menu_btn);
         self.push_hit(HitId::ToggleLog, self.btn_toggle_log);
         if state.log_expanded && self.log_scrollbar_thumb.h > 0.0 {
             self.push_hit(
@@ -658,6 +972,11 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{OperationalWarnCode, OperationalWarningRecord, SystemHealthState};
+
+    fn center(r: RectF) -> (f32, f32) {
+        (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
 
     #[test]
     fn disk_refresh_button_ssd_card_and_header_refresh_are_strictly_isolated() {
@@ -665,8 +984,7 @@ mod tests {
         for (w, h) in [(1060.0_f32, 760.0_f32), (660.0_f32, 500.0_f32)] {
             let layout = Layout::compute(&state, w, h);
 
-            let qx = layout.ssd_quick_btn.x + layout.ssd_quick_btn.w * 0.5;
-            let qy = layout.ssd_quick_btn.y + layout.ssd_quick_btn.h * 0.5;
+            let (qx, qy) = center(layout.ssd_quick_btn);
             assert_eq!(layout.hit_test(qx, qy), Some(HitId::SsdQuickCheck));
 
             let cx = layout.hw_tiles[4].x + 14.0;
@@ -674,12 +992,96 @@ mod tests {
             assert!(!layout.ssd_quick_btn.contains(cx, cy));
             assert_eq!(layout.hit_test(cx, cy), Some(HitId::SsdCard));
 
-            let rx = layout.btn_refresh.x + layout.btn_refresh.w * 0.5;
-            let ry = layout.btn_refresh.y + layout.btn_refresh.h * 0.5;
+            let (rx, ry) = center(layout.btn_refresh);
             assert_eq!(layout.hit_test(rx, ry), Some(HitId::BtnRefresh));
 
             assert!(!layout.btn_refresh.contains(qx, qy));
             assert!(!layout.ssd_quick_btn.contains(rx, ry));
         }
+    }
+
+    #[test]
+    fn all_action_menu_three_dots_buttons_and_pawnio_modal_are_strictly_isolated() {
+        let mut state = AppState::new(1.0);
+        state.health_state = SystemHealthState::NoOptimo;
+        state.telemetry.cpu_temp_c = Some(92);
+        state.telemetry.ram_temp_avg_c = Some(60);
+        state.telemetry.gpu_temp_c = Some(88);
+        state.telemetry.ssd_temp_c = Some(74);
+        state
+            .metrics
+            .stability_diagnostics
+            .last_run_operational_warnings
+            .push(OperationalWarningRecord {
+                code: OperationalWarnCode::T05SoftwareDistributionLocked,
+                stage: "T05".to_string(),
+                detail: "SoftwareDistribution en uso".to_string(),
+            });
+
+        for (w, h) in [(1060.0_f32, 760.0_f32), (660.0_f32, 540.0_f32)] {
+            let l = Layout::compute(&state, w, h);
+
+            // Cabecera: StatePill y HealthActionMenu (⋮) no colisionan ni con BtnRefresh
+            let (hx, hy) = center(l.health_menu_btn);
+            assert_eq!(l.hit_test(hx, hy), Some(HitId::HealthActionMenu));
+            assert!(!l.state_pill_rect.contains(hx, hy));
+            assert!(!l.btn_refresh.contains(hx, hy));
+            let (sx, sy) = center(l.state_pill_rect);
+            assert_eq!(l.hit_test(sx, sy), Some(HitId::StatePill));
+
+            // Tarjetas CPU/RAM/GPU: sus ⋮ son estrictamente aislados de HwTile(_)
+            let (cwx, cwy) = center(l.cpu_warn_btn);
+            assert_eq!(l.hit_test(cwx, cwy), Some(HitId::CpuTempWarnMenu));
+            let (rwx, rwy) = center(l.ram_warn_btn);
+            assert_eq!(l.hit_test(rwx, rwy), Some(HitId::RamTempWarnMenu));
+            let (gwx, gwy) = center(l.gpu_warn_btn);
+            assert_eq!(l.hit_test(gwx, gwy), Some(HitId::GpuTempWarnMenu));
+
+            // Tarjeta SSD: SsdAlertMenu (⋮), SsdQuickCheck (↻) y SsdCard no se solapan
+            let (sax, say) = center(l.ssd_alert_btn);
+            let (sqx, sqy) = center(l.ssd_quick_btn);
+            assert_eq!(l.hit_test(sax, say), Some(HitId::SsdAlertMenu));
+            assert_eq!(l.hit_test(sqx, sqy), Some(HitId::SsdQuickCheck));
+            assert!(!l.ssd_quick_btn.contains(sax, say));
+            assert!(!l.ssd_alert_btn.contains(sqx, sqy));
+
+            // Aviso operativo ⋮ junto a activity_pill no colisiona con ToggleLog
+            let (ox, oy) = center(l.op_warn_menu_btn);
+            assert_eq!(l.hit_test(ox, oy), Some(HitId::OperationalWarnMenu));
+            assert!(!l.btn_toggle_log.contains(ox, oy));
+        }
+
+        // Modal informativo de PawnIO: botones y checkbox aislados y capturan clicks por encima del fondo
+        state.pawnio_modal_open = true;
+        let lm = Layout::compute(&state, 1060.0, 760.0);
+        let (ix, iy) = center(lm.pawnio_btn_install);
+        let (lx, ly) = center(lm.pawnio_btn_later);
+        let (cx, cy) = center(lm.pawnio_chk_dismiss);
+        assert_eq!(lm.hit_test(ix, iy), Some(HitId::PawnIoInstall));
+        assert_eq!(lm.hit_test(lx, ly), Some(HitId::PawnIoLater));
+        assert_eq!(lm.hit_test(cx, cy), Some(HitId::PawnIoDismissChk));
+        assert!(!lm.pawnio_btn_later.contains(ix, iy));
+        assert_eq!(lm.hit_test(4.0, 4.0), Some(HitId::PawnIoScrim));
+    }
+
+    #[test]
+    fn flyout_card_measurement_wraps_long_event_titles_and_traceability_without_clipping() {
+        let title = "Eventos críticos del sistema en los últimos 7 días";
+        let trace = "Dato detectado: 11 eventos críticos en Visor de eventos (7 d · Kernel-Power (41) x11)";
+        let summary = "El Visor de eventos registró múltiples cierres inesperados o reinicios abruptos del sistema en la última semana.";
+        let steps = [
+            "Abre el Visor de eventos (eventvwr.msc) y revisa Registros de Windows > Sistema filtrando por nivel Crítico (ID 41).",
+            "Comprueba si coincidieron con cortes eléctricos, reinicios forzados o inestabilidad de drivers/overclock.",
+        ];
+        let narrow = measure_flyout_card(title, trace, summary, &steps, 340.0);
+        let wide = measure_flyout_card(title, trace, summary, &steps, 486.0);
+
+        // El título largo y la traza de 11 eventos expanden su altura automáticamente sin recortarse
+        assert!(narrow.title_h > 22.0);
+        assert!(narrow.trace_h > 16.5);
+        assert!(narrow.total_h > wide.total_h);
+        assert_eq!(narrow.step_heights.len(), 2);
+        assert!(narrow.step_heights.iter().all(|&h| h >= 21.0));
+        assert!(estimate_wrapped_lines(trace, 420.0, 6.4) >= 2);
     }
 }

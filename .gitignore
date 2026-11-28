@@ -1,6 +1,12 @@
 /target
+/dist
+dist/
+/modules
+modules/
 /logs
 logs/
+/.agent
+.agent/
 LimpiaWindows.exe
 *.lnk
 *.pdb

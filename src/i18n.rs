@@ -3,7 +3,7 @@ use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserDefaultUILa
 
 use crate::core::{CorruptReason, LogLevel, Profile};
 use crate::hardware::PendingRebootReason;
-use crate::metrics::{PurgeReport, SystemHealthState, ThemeMode};
+use crate::metrics::{ActionGuideId, PurgeReport, SystemHealthState, ThemeMode};
 
 /// Idioma activo resuelto en tiempo de ejecución (extensible añadiendo nuevas variantes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -197,7 +197,7 @@ impl StageId {
             (Language::Es, StageId::T03) => "Limpiando temporales de sistema y cachés de Windows...",
             (Language::Es, StageId::T04) => "Vaciando Papelera de reciclaje y caché DNS...",
             (Language::Es, StageId::T05) => "Renovando caché de Windows Update...",
-            (Language::Es, StageId::T06) => "Leyendo SMART NVMe nativo y ejecutando TRIM...",
+            (Language::Es, StageId::T06) => "Leyendo salud SMART NVMe y ejecutando TRIM...",
             (Language::Es, StageId::T07) => "Creando copia de seguridad preventiva del Registro...",
             (Language::Es, StageId::T08) => "Comprobando volúmenes NTFS, volcados y Firewall...",
             (Language::Es, StageId::T09) => "Verificando y reparando imagen de Windows (DISM)...",
@@ -215,7 +215,7 @@ impl StageId {
             (Language::En, StageId::T03) => "Cleaning system temp files and safe Windows caches...",
             (Language::En, StageId::T04) => "Emptying Recycle Bin and flushing DNS cache...",
             (Language::En, StageId::T05) => "Refreshing Windows Update cache...",
-            (Language::En, StageId::T06) => "Reading native NVMe SMART and running SSD TRIM...",
+            (Language::En, StageId::T06) => "Reading NVMe SMART health and running SSD TRIM...",
             (Language::En, StageId::T07) => "Creating preventive Registry backup...",
             (Language::En, StageId::T08) => "Checking NTFS volumes, crash minidumps, and Firewall...",
             (Language::En, StageId::T09) => "Verifying and repairing Windows image (DISM)...",
@@ -338,6 +338,9 @@ pub enum LogMessage {
     T04BinWarn {
         err: String,
     },
+    T04DnsWarn {
+        err: String,
+    },
 
     // T05: Caché Windows Update
     T05Sim {
@@ -385,10 +388,12 @@ pub enum LogMessage {
         err: String,
     },
     T08Minidumps {
-        count: i32,
+        total: i32,
+        recent_7d: i32,
     },
     T08FirewallSim,
     T08FirewallOk,
+    T08FirewallWarn,
 
     // T09: DISM /RestoreHealth
     T09Sim,
@@ -456,6 +461,12 @@ pub enum LogMessage {
     Opt03Ok,
     Opt04Sim,
     Opt04Ok,
+    // Instalación opcional de PawnIO (sensores térmicos CPU/RAM)
+    PawnIoInstalledHotReloaded,
+    PawnIoInstallNeedsReboot,
+    PawnIoInstallFallback {
+        detail: String,
+    },
 }
 
 impl LogMessage {
@@ -675,6 +686,13 @@ impl LogMessage {
                     format!("Aviso en Papelera: {err} (caché DNS limpiada).")
                 }
             }
+            LogMessage::T04DnsWarn { err } => {
+                if en {
+                    format!("DNS cache flush warning: {err}")
+                } else {
+                    format!("Aviso al vaciar caché DNS: {err}")
+                }
+            }
             LogMessage::T05Sim { mb } => {
                 if en {
                     format!("(simulation mode) Current Windows Update cache size: {mb:.1} MB.")
@@ -766,11 +784,29 @@ impl LogMessage {
                     format!("No se pudo consultar {letter}:: {err}")
                 }
             }
-            LogMessage::T08Minidumps { count } => {
+            LogMessage::T08Minidumps { total, recent_7d } => {
                 if en {
-                    format!("Crash Minidumps detected (preserved): {count}")
+                    if *total == 0 {
+                        "No crash Minidumps found.".to_string()
+                    } else if *recent_7d > 0 {
+                        format!(
+                            "Crash Minidumps detected (preserved): {recent_7d} recent (<=7d) / {total} total."
+                        )
+                    } else {
+                        format!(
+                            "Old crash Minidumps preserved (informational, >7d): {total}."
+                        )
+                    }
+                } else if *total == 0 {
+                    "Sin volcados Minidump detectados.".to_string()
+                } else if *recent_7d > 0 {
+                    format!(
+                        "Volcados Minidump detectados (conservados): {recent_7d} recientes (<=7d) / {total} en total."
+                    )
                 } else {
-                    format!("Volcados Minidump detectados (conservados): {count}")
+                    format!(
+                        "Volcados Minidump antiguos conservados (informativo, >7d): {total}."
+                    )
                 }
             }
             LogMessage::T08FirewallSim => {
@@ -782,9 +818,16 @@ impl LogMessage {
             }
             LogMessage::T08FirewallOk => {
                 if en {
-                    "Windows Firewall service (mpssvc) verified.".to_string()
+                    "Windows Firewall service (mpssvc) verified running.".to_string()
                 } else {
-                    "Servicio de Firewall (mpssvc) verificado.".to_string()
+                    "Servicio de Firewall (mpssvc) verificado en ejecución.".to_string()
+                }
+            }
+            LogMessage::T08FirewallWarn => {
+                if en {
+                    "Windows Firewall service (mpssvc) does not appear to be running.".to_string()
+                } else {
+                    "El servicio de Firewall de Windows (mpssvc) no parece estar en ejecución.".to_string()
                 }
             }
             LogMessage::T09Sim => {
@@ -977,6 +1020,27 @@ impl LogMessage {
                     "MenuShowDelay (100ms) y MouseHoverTime (150ms) verificados.".to_string()
                 }
             }
+            LogMessage::PawnIoInstalledHotReloaded => {
+                if en {
+                    "PawnIO installed and verified. CPU/RAM thermal sensors hot-reloaded.".to_string()
+                } else {
+                    "PawnIO instalado y verificado. Sensores térmicos de CPU y RAM recargados en caliente.".to_string()
+                }
+            }
+            LogMessage::PawnIoInstallNeedsReboot => {
+                if en {
+                    "PawnIO installed (exit 3010). Restart Windows to activate the driver.".to_string()
+                } else {
+                    "PawnIO instalado (código 3010). Reinicia Windows para activar el controlador.".to_string()
+                }
+            }
+            LogMessage::PawnIoInstallFallback { detail } => {
+                if en {
+                    format!("Automatic PawnIO setup did not complete ({detail}). Opened official releases page.")
+                } else {
+                    format!("La instalación automática de PawnIO no pudo completarse ({detail}). Se abrió la página oficial de descargas.")
+                }
+            }
         }
     }
 }
@@ -990,7 +1054,13 @@ pub struct Strings {
     pub state_critical: &'static str,
     pub tooltip_state_prefix: &'static str,
     pub tooltip_all_normal: &'static str,
-    // Monitores de hardware
+    // Monitores de hardware y sección Información del sistema
+    pub sysinfo_section_title: &'static str,
+    pub bar_usage: &'static str,
+    pub bar_activity: &'static str,
+    pub bar_health: &'static str,
+    pub bar_temp: &'static str,
+    pub bar_temp_short: &'static str,
     pub hw_cpu: &'static str,
     pub hw_ram: &'static str,
     pub hw_disk: &'static str,
@@ -1039,9 +1109,6 @@ pub struct Strings {
     pub profile_basic_desc: &'static str,
     pub profile_standard_desc: &'static str,
     pub profile_deep_desc: &'static str,
-    pub profile_basic_areas: &'static str,
-    pub profile_standard_areas: &'static str,
-    pub profile_deep_areas: &'static str,
     pub profile_tooltip_hdr: &'static str,
     pub btn_general_opt: &'static str,
     pub tasks_col_clean: &'static str,
@@ -1107,6 +1174,32 @@ pub struct Strings {
     pub status_sim_completed: &'static str,
     pub status_background_on: &'static str,
     pub status_background_off: &'static str,
+    // Desplegable accionable (⋮) de pasos recomendados y severidades
+    pub flyout_health_title: &'static str,
+    pub flyout_op_warn_title: &'static str,
+    pub flyout_thermal_title: &'static str,
+    pub flyout_trace_prefix: &'static str,
+    pub flyout_steps_hdr: &'static str,
+    pub flyout_no_warnings: &'static str,
+    pub op_warn_badge_one: &'static str,
+    pub op_warn_badge_many: &'static str,
+    pub sev_critical: &'static str,
+    pub sev_suboptimal: &'static str,
+    pub sev_warning: &'static str,
+    pub sev_info: &'static str,
+    // Diálogo informativo de instalación opcional de PawnIO (temp. CPU y RAM)
+    pub pawnio_modal_title: &'static str,
+    pub pawnio_modal_body: &'static str,
+    pub pawnio_modal_note: &'static str,
+    pub pawnio_btn_install: &'static str,
+    pub pawnio_btn_later: &'static str,
+    pub pawnio_chk_dismiss: &'static str,
+    pub pawnio_installing: &'static str,
+    pub pawnio_installed_ok: &'static str,
+    pub pawnio_installed_reboot: &'static str,
+    pub pawnio_fallback_browser: &'static str,
+    pub opt_install_pawnio: &'static str,
+    pub dev_sim_no_pawnio: &'static str,
 }
 
 const STRINGS_ES: Strings = Strings {
@@ -1117,6 +1210,12 @@ const STRINGS_ES: Strings = Strings {
     state_critical: "Crítico",
     tooltip_state_prefix: "Estado del sistema",
     tooltip_all_normal: "Todos los indicadores del sistema están en rango normal.",
+    sysinfo_section_title: "Información del sistema",
+    bar_usage: "Uso",
+    bar_activity: "Actividad",
+    bar_health: "Salud",
+    bar_temp: "Temperatura",
+    bar_temp_short: "Temp.",
     hw_cpu: "CPU",
     hw_ram: "RAM",
     hw_disk: "DISCO",
@@ -1162,9 +1261,6 @@ const STRINGS_ES: Strings = Strings {
     profile_basic_desc: "Limpieza ultrarrápida y riesgo cero: solo temporales del usuario y cachés ligeras inocuas.",
     profile_standard_desc: "Mantenimiento habitual completo y seguro: temporales, cachés Windows, Papelera, DNS, Update y TRIM.",
     profile_deep_desc: "Mantenimiento integral exhaustivo: respaldo previo, DISM, WinSxS, SFC/WMI y escáner personal.",
-    profile_basic_areas: "Áreas: Temporales de usuario · Miniaturas, INetCache y TempState UWP  |  2 tareas · ~6 s",
-    profile_standard_areas: "Áreas: Usuario + Windows Temp/WER · Papelera y DNS · Update · TRIM/SMART · NTFS  |  7 tareas · ~40 s",
-    profile_deep_areas: "Áreas: Todo Estándar + Respaldo Reg · DISM · WinSxS · SFC/WMI · Escáner personal  |  12 tareas · ~10 min",
     profile_tooltip_hdr: "Alcance del perfil seleccionado",
     btn_general_opt: "Optimización general",
     tasks_col_clean: "LIMPIEZA Y MANTENIMIENTO RÁPIDO",
@@ -1219,7 +1315,7 @@ const STRINGS_ES: Strings = Strings {
     cat_feature: "Novedad",
     confirm_risk_title: "Confirmar limpieza profunda",
     confirm_accept: "Confirmar e iniciar",
-    status_ready_suffix: "listo · Motor nativo Rust + Direct2D.",
+    status_ready_suffix: "listo.",
     status_sim_tag: "(modo simulado)",
     status_smart_quick: "Comprobación rápida SMART NVMe en curso...",
     status_refreshing: "Actualizando sensores, SMART NVMe y especificaciones...",
@@ -1237,6 +1333,30 @@ const STRINGS_ES: Strings = Strings {
     status_sim_completed: "Completado (modo simulado)",
     status_background_on: "Modo segundo plano activo: prioridad e hilos limitados para multitarea.",
     status_background_off: "Prioridad normal restaurada (primer plano).",
+    flyout_health_title: "Pasos recomendados del sistema",
+    flyout_op_warn_title: "Avisos operativos de la última ejecución",
+    flyout_thermal_title: "Guía de alerta térmica / hardware",
+    flyout_trace_prefix: "Dato detectado:",
+    flyout_steps_hdr: "Cómo solucionarlo:",
+    flyout_no_warnings: "No hay advertencias activas en este momento.",
+    op_warn_badge_one: "1 aviso",
+    op_warn_badge_many: "avisos",
+    sev_critical: "Crítico",
+    sev_suboptimal: "No Óptimo",
+    sev_warning: "Advertencia",
+    sev_info: "Informativo",
+    pawnio_modal_title: "Instalar PawnIO (temperaturas de CPU y RAM)",
+    pawnio_modal_body: "PawnIO es un controlador firmado y open-source compatible con Secure Boot y HVCI. Limpia Windows lo usa únicamente en modo solo lectura para mostrar las temperaturas reales de CPU y RAM (en lugar de N/D).",
+    pawnio_modal_note: "Es 100 % opcional: si eliges «Ahora no», la aplicación seguirá funcionando con total normalidad mostrando N/D en las temperaturas de CPU y RAM.",
+    pawnio_btn_install: "Instalar PawnIO",
+    pawnio_btn_later: "Ahora no",
+    pawnio_chk_dismiss: "No volver a mostrar este aviso",
+    pawnio_installing: "Descargando, verificando firma digital e instalando PawnIO...",
+    pawnio_installed_ok: "PawnIO instalado correctamente. Sensores de CPU y RAM recargados en caliente.",
+    pawnio_installed_reboot: "PawnIO instalado. Reinicia Windows para activar el controlador térmico.",
+    pawnio_fallback_browser: "No se pudo completar la instalación automática. Se abrió la página oficial de descargas de PawnIO.",
+    opt_install_pawnio: "Instalar PawnIO (temp. CPU/RAM)",
+    dev_sim_no_pawnio: "Simular sin PawnIO",
 };
 
 const STRINGS_EN: Strings = Strings {
@@ -1247,6 +1367,12 @@ const STRINGS_EN: Strings = Strings {
     state_critical: "Critical",
     tooltip_state_prefix: "System status",
     tooltip_all_normal: "All system indicators are within normal ranges.",
+    sysinfo_section_title: "System information",
+    bar_usage: "Usage",
+    bar_activity: "Activity",
+    bar_health: "Health",
+    bar_temp: "Temperature",
+    bar_temp_short: "Temp.",
     hw_cpu: "CPU",
     hw_ram: "RAM",
     hw_disk: "DISK",
@@ -1292,9 +1418,6 @@ const STRINGS_EN: Strings = Strings {
     profile_basic_desc: "Ultra-fast, zero-risk cleanup: user temp files and lightweight caches only.",
     profile_standard_desc: "Complete safe routine maintenance: user & system temps, Recycle Bin, DNS, Update cache, and TRIM.",
     profile_deep_desc: "Comprehensive deep maintenance: Registry backup, DISM, WinSxS, SFC/WMI, and personal file scan.",
-    profile_basic_areas: "Scope: User Temp · Thumbnails, INetCache & UWP TempState  |  2 tasks · ~6 s",
-    profile_standard_areas: "Scope: User + Windows Temp/WER · Recycle Bin & DNS · Update · TRIM/SMART · NTFS  |  7 tasks · ~40 s",
-    profile_deep_areas: "Scope: All Standard + Reg Backup · DISM · WinSxS · SFC/WMI · Personal scan  |  12 tasks · ~10 min",
     profile_tooltip_hdr: "Selected profile scope",
     btn_general_opt: "General optimization",
     tasks_col_clean: "CLEANUP & QUICK MAINTENANCE",
@@ -1349,7 +1472,7 @@ const STRINGS_EN: Strings = Strings {
     cat_feature: "Feature",
     confirm_risk_title: "Confirm deep maintenance",
     confirm_accept: "Confirm & start",
-    status_ready_suffix: "ready · Native Rust + Direct2D engine.",
+    status_ready_suffix: "ready.",
     status_sim_tag: "(simulation mode)",
     status_smart_quick: "Running quick NVMe SMART check...",
     status_refreshing: "Refreshing sensors, NVMe SMART, and specifications...",
@@ -1367,6 +1490,30 @@ const STRINGS_EN: Strings = Strings {
     status_sim_completed: "Completed (simulation mode)",
     status_background_on: "Background mode active: CPU priority and threads throttled for multitasking.",
     status_background_off: "Normal priority restored (foreground).",
+    flyout_health_title: "Recommended system actions",
+    flyout_op_warn_title: "Last run operational notices",
+    flyout_thermal_title: "Thermal / hardware alert guidance",
+    flyout_trace_prefix: "Measured trigger:",
+    flyout_steps_hdr: "Recommended steps:",
+    flyout_no_warnings: "There are no active warnings right now.",
+    op_warn_badge_one: "1 notice",
+    op_warn_badge_many: "notices",
+    sev_critical: "Critical",
+    sev_suboptimal: "Suboptimal",
+    sev_warning: "Warning",
+    sev_info: "Info",
+    pawnio_modal_title: "Install PawnIO (CPU & RAM temperatures)",
+    pawnio_modal_body: "PawnIO is a signed, open-source kernel driver compatible with Secure Boot and HVCI. Limpia Windows uses it strictly read-only to display real CPU and RAM temperatures (instead of N/A).",
+    pawnio_modal_note: "Completely optional: if you choose \"Not now\", the app continues working normally with N/A for CPU and RAM temperatures.",
+    pawnio_btn_install: "Install PawnIO",
+    pawnio_btn_later: "Not now",
+    pawnio_chk_dismiss: "Don't show this prompt again",
+    pawnio_installing: "Downloading, verifying digital signature, and installing PawnIO...",
+    pawnio_installed_ok: "PawnIO installed successfully. CPU and RAM sensors hot-reloaded.",
+    pawnio_installed_reboot: "PawnIO installed. Restart Windows to activate the thermal driver.",
+    pawnio_fallback_browser: "Automatic installation could not complete. Opened official PawnIO releases page.",
+    opt_install_pawnio: "Install PawnIO (CPU/RAM temp)",
+    dev_sim_no_pawnio: "Simulate missing PawnIO",
 };
 
 pub fn tr(lang: Language) -> &'static Strings {
@@ -1386,10 +1533,12 @@ pub fn state_label(lang: Language, state: SystemHealthState) -> &'static str {
     }
 }
 
-/// Normaliza cualquier token de estado heredado o serializado (p. ej. `"critical"`, `"suboptimal"`,
-/// `"warning"`, `"optimal"`) al texto localizado oficial en español o inglés.
+/// Normaliza cualquier token de estado heredado o serializado (p. ej. `"critical"`, `"No Óptimo"`,
+/// `"suboptimal"`, `"warning"`, `"optimal"`) al texto localizado oficial en español o inglés.
+/// Usa `.to_lowercase()` Unicode completo (evita el bug `to_ascii_lowercase()` con `'Ó'`).
+#[allow(dead_code)]
 pub fn localize_state_token(lang: Language, raw: &str) -> &'static str {
-    let norm = raw.trim().to_ascii_lowercase();
+    let norm = raw.trim().to_lowercase();
     let state = match norm.as_str() {
         "critical" | "crítico" | "critico" => SystemHealthState::Critico,
         "suboptimal" | "no óptimo" | "no optimo" => SystemHealthState::NoOptimo,
@@ -1447,12 +1596,47 @@ pub fn profile_desc(lang: Language, profile: Profile) -> &'static str {
     }
 }
 
-pub fn profile_areas(lang: Language, profile: Profile) -> &'static str {
-    let s = tr(lang);
-    match profile {
-        Profile::Basico => s.profile_basic_areas,
-        Profile::Estandar => s.profile_standard_areas,
-        Profile::Profundo => s.profile_deep_areas,
+pub fn fmt_profile_areas(lang: Language, profile: Profile, est_sec: f64) -> String {
+    let dur = if est_sec < 1.0 {
+        "< 1 s".to_string()
+    } else if est_sec < 60.0 {
+        format!("~{} s", est_sec.round().max(1.0) as u64)
+    } else {
+        format!("~{} min", (est_sec / 60.0).round().max(1.0) as u64)
+    };
+    match (lang, profile) {
+        (Language::Es, Profile::Basico) => {
+            format!("Áreas: Temporales de usuario · Miniaturas, INetCache y TempState UWP  |  2 tareas · {dur}")
+        }
+        (Language::Es, Profile::Estandar) => {
+            format!("Áreas: Usuario + Windows Temp/WER · Papelera y DNS · Update · TRIM/SMART · NTFS  |  7 tareas · {dur}")
+        }
+        (Language::Es, Profile::Profundo) => {
+            format!("Áreas: Todo Estándar + Respaldo Reg · DISM · WinSxS · SFC/WMI · Escáner personal  |  12 tareas · {dur}")
+        }
+        (Language::En, Profile::Basico) => {
+            format!("Scope: User Temp · Thumbnails, INetCache & UWP TempState  |  2 tasks · {dur}")
+        }
+        (Language::En, Profile::Estandar) => {
+            format!("Scope: User + Windows Temp/WER · Recycle Bin & DNS · Update · TRIM/SMART · NTFS  |  7 tasks · {dur}")
+        }
+        (Language::En, Profile::Profundo) => {
+            format!("Scope: All Standard + Reg Backup · DISM · WinSxS · SFC/WMI · Personal scan  |  12 tasks · {dur}")
+        }
+    }
+}
+
+/// Barra inferior tras refresco manual: separa inequívocamente la salud del SSD del estado global del sistema.
+pub fn fmt_manual_refresh_status(
+    lang: Language,
+    disk_label: &str,
+    ssd_health_txt: &str,
+    state: SystemHealthState,
+) -> String {
+    let st = state_label(lang, state);
+    match lang {
+        Language::Es => format!("{disk_label} ({ssd_health_txt}) · Estado del sistema: {st}"),
+        Language::En => format!("{disk_label} ({ssd_health_txt}) · System status: {st}"),
     }
 }
 
@@ -1542,15 +1726,17 @@ pub fn pending_reboot_reason_label(lang: Language, reason: PendingRebootReason) 
     match (lang, reason) {
         (Language::Es, PendingRebootReason::Cbs) => "Servicio de componentes (CBS)",
         (Language::Es, PendingRebootReason::WindowsUpdate) => "Windows Update",
-        (Language::Es, PendingRebootReason::PendingFileRenames) => "Operaciones de archivos pendientes",
+        (Language::Es, PendingRebootReason::UpdateExeVolatile) => "Actualización de Windows (UpdateExeVolatile)",
+        (Language::Es, PendingRebootReason::ComputerRename) => "Cambio pendiente de nombre de equipo",
         (Language::En, PendingRebootReason::Cbs) => "Component Based Servicing (CBS)",
         (Language::En, PendingRebootReason::WindowsUpdate) => "Windows Update",
-        (Language::En, PendingRebootReason::PendingFileRenames) => "Pending file rename operations",
+        (Language::En, PendingRebootReason::UpdateExeVolatile) => "Windows Update (UpdateExeVolatile)",
+        (Language::En, PendingRebootReason::ComputerRename) => "Pending computer rename",
     }
 }
 
 // ============================================================================
-// Motivos de evaluación de salud del sistema (consumidos por metrics.rs)
+// Motivos de evaluación determinista de salud del sistema (metrics.rs)
 // ============================================================================
 
 pub fn health_reason_disk_smart_alert(lang: Language) -> String {
@@ -1583,15 +1769,57 @@ pub fn health_reason_disk_media_errors(lang: Language, errs: i64) -> String {
 
 pub fn health_reason_disk_temp_crit(lang: Language, temp_c: i32) -> String {
     match lang {
-        Language::Es => format!("Temperatura crítica del disco ({temp_c}°C)"),
-        Language::En => format!("Critical disk temperature ({temp_c}°C)"),
+        Language::Es => format!("Temperatura crítica del disco NVMe ({temp_c} °C)"),
+        Language::En => format!("Critical NVMe drive temperature ({temp_c} °C)"),
     }
 }
 
 pub fn health_reason_disk_temp_high(lang: Language, temp_c: i32) -> String {
     match lang {
-        Language::Es => format!("Temperatura elevada del disco ({temp_c}°C)"),
-        Language::En => format!("Elevated disk temperature ({temp_c}°C)"),
+        Language::Es => format!("Temperatura elevada del disco NVMe ({temp_c} °C)"),
+        Language::En => format!("Elevated NVMe drive temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_gpu_temp_crit(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura crítica de la GPU ({temp_c} °C)"),
+        Language::En => format!("Critical GPU temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_gpu_temp_high(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura elevada de la GPU ({temp_c} °C)"),
+        Language::En => format!("Elevated GPU temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_cpu_temp_crit(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura crítica de la CPU ({temp_c} °C)"),
+        Language::En => format!("Critical CPU temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_cpu_temp_high(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura elevada de la CPU ({temp_c} °C)"),
+        Language::En => format!("Elevated CPU temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_ram_temp_crit(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura crítica de la memoria RAM ({temp_c} °C)"),
+        Language::En => format!("Critical RAM temperature ({temp_c} °C)"),
+    }
+}
+
+pub fn health_reason_ram_temp_high(lang: Language, temp_c: i32) -> String {
+    match lang {
+        Language::Es => format!("Temperatura elevada de la memoria RAM ({temp_c} °C)"),
+        Language::En => format!("Elevated RAM temperature ({temp_c} °C)"),
     }
 }
 
@@ -1616,10 +1844,48 @@ pub fn health_reason_last_run_errors(lang: Language, count: i32) -> String {
     }
 }
 
-pub fn health_reason_pending_reboot(lang: Language) -> String {
+pub fn health_reason_pending_reboot(lang: Language, reasons: &[String]) -> String {
+    let joined = reasons.join(", ");
     match lang {
-        Language::Es => "Reinicio pendiente de Windows".to_string(),
-        Language::En => "Pending Windows reboot".to_string(),
+        Language::Es => {
+            if joined.is_empty() {
+                "Reinicio real pendiente de Windows".to_string()
+            } else {
+                format!("Reinicio pendiente de Windows ({joined})")
+            }
+        }
+        Language::En => {
+            if joined.is_empty() {
+                "Pending Windows reboot".to_string()
+            } else {
+                format!("Pending Windows reboot ({joined})")
+            }
+        }
+    }
+}
+
+pub fn health_reason_pending_file_renames_info(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Es => format!(
+            "{count} operación(es) genérica(s) de archivo pendiente(s) (informativo, no requiere reinicio)"
+        ),
+        Language::En => format!(
+            "{count} generic pending file rename entry(ies) (informational, no OS reboot required)"
+        ),
+    }
+}
+
+pub fn health_reason_ntfs_dirty(lang: Language, vols: &str) -> String {
+    match lang {
+        Language::Es => format!("Volumen NTFS marcado con errores pendientes ({vols})"),
+        Language::En => format!("NTFS volume marked dirty ({vols})"),
+    }
+}
+
+pub fn health_reason_firewall_inactive(lang: Language) -> String {
+    match lang {
+        Language::Es => "Servicio de Firewall de Windows (mpssvc) detenido".to_string(),
+        Language::En => "Windows Firewall service (mpssvc) is not running".to_string(),
     }
 }
 
@@ -1630,28 +1896,576 @@ pub fn health_reason_corrupt_files(lang: Language, count: i32) -> String {
     }
 }
 
-pub fn health_reason_minidumps(lang: Language, count: i32, many: bool) -> String {
-    match (lang, many) {
-        (Language::Es, true) => format!("{count} volcados de error Minidump recientes"),
-        (Language::Es, false) => format!("{count} volcado(s) Minidump registrado(s)"),
-        (Language::En, true) => format!("{count} recent crash Minidump files"),
-        (Language::En, false) => format!("{count} crash Minidump file(s)"),
-    }
-}
-
-pub fn health_reason_last_run_warnings(lang: Language, count: i32) -> String {
-    match (lang, count == 1) {
-        (Language::Es, true) => "1 aviso en última ejecución".to_string(),
-        (Language::Es, false) => format!("{count} avisos en última ejecución"),
-        (Language::En, true) => "1 warning in last run".to_string(),
-        (Language::En, false) => format!("{count} warnings in last run"),
-    }
-}
-
-pub fn health_reason_critical_events(lang: Language, count: i32) -> String {
+pub fn health_reason_minidumps_recent(
+    lang: Language,
+    recent_count: i32,
+    latest_age_days: Option<f64>,
+) -> String {
     match lang {
-        Language::Es => format!("{count} eventos críticos en registros (últimos 7 días)"),
-        Language::En => format!("{count} critical system events (last 7 days)"),
+        Language::Es => match latest_age_days {
+            Some(d) if d < 1.0 => format!("{recent_count} volcado(s) Minidump reciente(s) (hoy)"),
+            Some(d) => format!(
+                "{recent_count} volcado(s) Minidump reciente(s) (último hace {:.0} d)",
+                d.round().max(1.0)
+            ),
+            None => format!("{recent_count} volcado(s) Minidump reciente(s) (<= 7 días)"),
+        },
+        Language::En => match latest_age_days {
+            Some(d) if d < 1.0 => format!("{recent_count} recent crash Minidump(s) (today)"),
+            Some(d) => format!(
+                "{recent_count} recent crash Minidump(s) (latest {:.0}d ago)",
+                d.round().max(1.0)
+            ),
+            None => format!("{recent_count} recent crash Minidump(s) (<= 7 days)"),
+        },
+    }
+}
+
+pub fn health_reason_minidumps_isolated_info(
+    lang: Language,
+    count: i32,
+    latest_age_days: Option<f64>,
+) -> String {
+    match (lang, latest_age_days) {
+        (Language::Es, Some(d)) if d <= 7.0 => format!(
+            "{count} volcado Minidump aislado (hace {:.1} d, > 48 h, informativo)",
+            d
+        ),
+        (Language::Es, _) => format!(
+            "{count} volcado(s) Minidump antiguo(s) conservado(s) (> 7 días, informativo)"
+        ),
+        (Language::En, Some(d)) if d <= 7.0 => format!(
+            "{count} isolated crash Minidump ({:.1}d ago, > 48h, informational)",
+            d
+        ),
+        (Language::En, _) => format!(
+            "{count} old crash Minidump(s) preserved (> 7 days, informational)"
+        ),
+    }
+}
+
+pub fn health_reason_operational_warnings_info(lang: Language, count: usize) -> String {
+    match lang {
+        Language::Es => format!(
+            "{count} aviso(s) operativo(s) benigno(s) en la última tarea (no degrada salud del sistema)"
+        ),
+        Language::En => format!(
+            "{count} benign operational notice(s) in last run (does not degrade system health)"
+        ),
+    }
+}
+
+pub fn health_reason_critical_events_summary(
+    lang: Language,
+    count_7d: i32,
+    count_48h: Option<i32>,
+    top_source: Option<&str>,
+) -> String {
+    let src_part = top_source.map(|s| format!(" · {s}")).unwrap_or_default();
+    match (lang, count_48h) {
+        (Language::Es, Some(n48)) if n48 >= 3 => format!(
+            "{n48} eventos críticos en últimas 48 h ({count_7d} en 7 d{src_part})"
+        ),
+        (Language::Es, _) => format!(
+            "{count_7d} eventos críticos en Visor de eventos (7 d{src_part})"
+        ),
+        (Language::En, Some(n48)) if n48 >= 3 => format!(
+            "{n48} critical system events in last 48h ({count_7d} in 7d{src_part})"
+        ),
+        (Language::En, _) => format!(
+            "{count_7d} critical system events in Event Viewer (7d{src_part})"
+        ),
+    }
+}
+
+pub fn health_reason_critical_events_low_info(
+    lang: Language,
+    count_7d: i32,
+    top_source: Option<&str>,
+) -> String {
+    let src_part = top_source.map(|s| format!(" · {s}")).unwrap_or_default();
+    match lang {
+        Language::Es => format!(
+            "{count_7d} evento(s) crítico(s) aislado(s) en 7 d (informativo{src_part})"
+        ),
+        Language::En => format!(
+            "{count_7d} isolated critical system event(s) in 7d (informational{src_part})"
+        ),
+    }
+}
+
+// ============================================================================
+// Catálogo completo de guías resolutivas para desplegables accionables (⋮)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActionGuideContent {
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub steps: &'static [&'static str],
+}
+
+pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideContent {
+    match (lang, id) {
+        (Language::Es, ActionGuideId::RealPendingReboot) => ActionGuideContent {
+            title: "Reinicio real pendiente de Windows",
+            summary: "Windows tiene cambios críticos en cola (actualizaciones o componentes CBS) pendientes de aplicar al reiniciar.",
+            steps: &[
+                "Guarda tu trabajo abierto y cierra las aplicaciones activas.",
+                "Abre Inicio -> Inicio/Apagado -> Reiniciar (no uses Apagar ni Suspender).",
+                "Tras volver al escritorio, abre Limpia Windows y pulsa el botón de refrescar (↻).",
+            ],
+        },
+        (Language::En, ActionGuideId::RealPendingReboot) => ActionGuideContent {
+            title: "Pending Windows OS reboot",
+            summary: "Windows has queued OS updates, CBS servicing changes, or a pending rename awaiting a full restart.",
+            steps: &[
+                "Save all open work and close active applications.",
+                "Use Start -> Power -> Restart (avoid Shut down or Sleep, as Fast Startup skips reboot completion).",
+                "After signing back in, reopen Limpia Windows and click Refresh (↻).",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::RecentMinidumps) => ActionGuideContent {
+            title: "Volcados de error Minidump recientes (<= 7 días)",
+            summary: "Windows registró al menos un bloqueo grave (BSOD) en la última semana.",
+            steps: &[
+                "Revisa los archivos recientes en C:\\Windows\\Minidump (con WinDbg o BlueScreenView) para identificar el driver causante.",
+                "Actualiza controladores de GPU, chipset y almacenamiento, y comprueba la estabilidad de RAM/OC.",
+                "Una vez revisados, mueve o archiva esos .dmp fuera de C:\\Windows\\Minidump y pulsa ↻ para limpiar el aviso.",
+            ],
+        },
+        (Language::En, ActionGuideId::RecentMinidumps) => ActionGuideContent {
+            title: "Recent crash Minidumps (<= 7 days)",
+            summary: "Windows recorded one or more kernel crash dumps (BSOD) during the last 7 days.",
+            steps: &[
+                "Inspect recent .dmp files in C:\\Windows\\Minidump (using WinDbg or BlueScreenView) to identify the faulting driver.",
+                "Update GPU, chipset, and storage drivers and verify RAM/overclock stability.",
+                "Once reviewed, archive or move the .dmp files out of C:\\Windows\\Minidump and click ↻ to clear this warning.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::CriticalEvents7d) => ActionGuideContent {
+            title: "Eventos críticos en el Visor de eventos (7 días)",
+            summary: "El registro Sistema acumula 5 o más eventos de nivel Crítico (p. ej. Kernel-Power 41) en la última semana.",
+            steps: &[
+                "Pulsa Win+R, ejecuta eventvwr.msc y abre Registros de Windows -> Sistema.",
+                "Filtra por nivel «Crítico» para revisar si son apagados forzados (Kernel-Power 41) o fallos de hardware/drivers.",
+                "Comprueba fuente de alimentación, cables, BIOS/drivers y evita cortes bruscos; el aviso desaparecerá al transcurrir 7 días estables.",
+            ],
+        },
+        (Language::En, ActionGuideId::CriticalEvents7d) => ActionGuideContent {
+            title: "Critical Event Viewer entries (last 7 days)",
+            summary: "The Windows System event log recorded 5 or more Critical events (e.g., Kernel-Power 41) in the last 7 days.",
+            steps: &[
+                "Press Win+R, run eventvwr.msc, and open Windows Logs -> System.",
+                "Filter by Level: Critical to check for unexpected power losses (Kernel-Power 41) or driver crashes.",
+                "Check PSU cabling, BIOS/driver updates, and system stability; this notice clears automatically after 7 clean days.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::SsdSmartCritical) => ActionGuideContent {
+            title: "Alerta crítica SMART en disco NVMe",
+            summary: "El controlador del SSD ha activado el campo Critical Warning del registro NVMe 0x02.",
+            steps: &[
+                "Realiza de inmediato una copia de seguridad de tus archivos importantes en otro disco o nube.",
+                "Abre Especificaciones -> SMART o CrystalDiskInfo para comprobar repuesto disponible y errores.",
+                "Planifica la sustitución de la unidad antes de que entre en modo solo lectura.",
+            ],
+        },
+        (Language::En, ActionGuideId::SsdSmartCritical) => ActionGuideContent {
+            title: "NVMe SMART critical warning flag",
+            summary: "The SSD controller reported a non-zero Critical Warning bit in NVMe Health Log Page 0x02.",
+            steps: &[
+                "Back up important data immediately to another drive or cloud storage.",
+                "Inspect full SMART details (available spare, temperature, media errors).",
+                "Plan drive replacement before the controller enters read-only protection mode.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::SsdHealthCritical) => ActionGuideContent {
+            title: "Salud del disco crítica (< 50 %)",
+            summary: "El desgaste acumulado de celdas NAND supera la mitad de la vida nominal del SSD.",
+            steps: &[
+                "Mantén copias de seguridad actualizadas de tus datos críticos.",
+                "Reduce escrituras innecesarias y revisa los TBW acumulados en Especificaciones -> SMART.",
+                "Evalúa sustituir el SSD preventivamente si sigue descendiendo.",
+            ],
+        },
+        (Language::En, ActionGuideId::SsdHealthCritical) => ActionGuideContent {
+            title: "Critical SSD health (< 50%)",
+            summary: "Cumulative NAND wear has consumed more than half of the drive's rated endurance.",
+            steps: &[
+                "Keep up-to-date backups of all critical files.",
+                "Check total TBW written under System specifications -> SMART.",
+                "Consider proactive drive replacement if wear continues increasing.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::SsdHealthWear) => ActionGuideContent {
+            title: "Desgaste moderado del disco (50–79 %)",
+            summary: "El SSD presenta desgaste apreciable pero aún operativo.",
+            steps: &[
+                "Mantén al menos un 15 % de espacio libre para facilitar la nivelación de desgaste (wear leveling).",
+                "Ejecuta periódicamente el perfil Estándar (incluye TRIM) y vigila la evolución en SMART.",
+                "Conserva respaldos regulares de tus documentos.",
+            ],
+        },
+        (Language::En, ActionGuideId::SsdHealthWear) => ActionGuideContent {
+            title: "Moderate SSD wear (50–79%)",
+            summary: "The SSD shows noticeable wear but remains operational.",
+            steps: &[
+                "Keep at least 15% free space to assist controller wear-leveling.",
+                "Run Standard maintenance periodically (includes TRIM) and monitor SMART trends.",
+                "Maintain regular backups of personal files.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::SsdMediaErrors) => ActionGuideContent {
+            title: "Errores de medios en el disco NVMe",
+            summary: "El SSD ha contabilizado errores de integridad o lectura/escritura no recuperables.",
+            steps: &[
+                "Haz copia de seguridad inmediata de tus datos.",
+                "Ejecuta chkdsk C: /f en consola de Administrador y verifica si el contador sigue subiendo.",
+                "Si los errores aumentan, tramita garantía o sustituye la unidad.",
+            ],
+        },
+        (Language::En, ActionGuideId::SsdMediaErrors) => ActionGuideContent {
+            title: "NVMe media and data integrity errors",
+            summary: "The SSD controller logged unrecoverable media or data integrity errors.",
+            steps: &[
+                "Back up important files immediately.",
+                "Run chkdsk C: /f from an elevated terminal and monitor whether the error count increases.",
+                "If errors continue rising, RMA or replace the drive.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::SsdTempHigh) => ActionGuideContent {
+            title: "Temperatura alta del disco NVMe",
+            summary: "El SSD supera el umbral térmico recomendado (>= 70 °C advertencia / >= 80 °C crítico).",
+            steps: &[
+                "Comprueba que el disipador M.2 de la placa base tenga bien colocado el pad térmico.",
+                "Mejora el flujo de aire de la caja y limpia el polvo de filtros y ventiladores.",
+                "Espera unos minutos tras cargas pesadas de escritura y pulsa ↻ en la tarjeta Salud del disco.",
+            ],
+        },
+        (Language::En, ActionGuideId::SsdTempHigh) => ActionGuideContent {
+            title: "High NVMe drive temperature",
+            summary: "The SSD exceeded safe thermal thresholds (>= 70 °C warning / >= 80 °C critical).",
+            steps: &[
+                "Verify the motherboard M.2 heatsink and thermal pad make firm contact.",
+                "Improve case airflow and clear dust from intake filters and fans.",
+                "Allow heavy I/O loads to cool down and click ↻ on the Disk Health card.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::GpuTempHigh) => ActionGuideContent {
+            title: "Temperatura elevada de la GPU",
+            summary: "La tarjeta gráfica supera el umbral térmico seguro (>= 85 °C advertencia / >= 92 °C crítico).",
+            steps: &[
+                "Cierra juegos o renders exigentes y verifica que los ventiladores de la GPU giren libremente.",
+                "Limpia el polvo del radiador/filtros de la caja y revisa la curva de ventilación.",
+                "Si persiste en reposo o baja carga, comprueba pasta/pads térmicos de la GPU.",
+            ],
+        },
+        (Language::En, ActionGuideId::GpuTempHigh) => ActionGuideContent {
+            title: "High GPU temperature",
+            summary: "The graphics adapter exceeded safe thermal thresholds (>= 85 °C warning / >= 92 °C critical).",
+            steps: &[
+                "Close heavy 3D/compute workloads and verify all GPU fans are spinning.",
+                "Clean dust from case filters and GPU heatsink, and check your fan curve.",
+                "If temperatures remain high at idle, inspect GPU thermal paste/pads.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::CpuTempHigh) => ActionGuideContent {
+            title: "Temperatura elevada de la CPU",
+            summary: "El procesador supera el umbral térmico seguro (>= 90 °C advertencia / >= 95 °C crítico).",
+            steps: &[
+                "Revisa el Administrador de tareas por si algún proceso mantiene la CPU al 100 %.",
+                "Comprueba la bomba AIO o ventilador del disipador, limpieza de polvo y curva PWM.",
+                "Si ocurre con poca carga, revisa el anclaje del disipador y renueva la pasta térmica.",
+            ],
+        },
+        (Language::En, ActionGuideId::CpuTempHigh) => ActionGuideContent {
+            title: "High CPU temperature",
+            summary: "The processor exceeded safe thermal thresholds (>= 90 °C warning / >= 95 °C critical).",
+            steps: &[
+                "Check Task Manager for runaway processes pegging CPU usage.",
+                "Verify CPU cooler fan / AIO pump operation, dust filters, and fan curves.",
+                "If temperatures spike under light load, check cooler mounting and reapply thermal paste.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::RamTempHigh) => ActionGuideContent {
+            title: "Temperatura elevada de la memoria RAM",
+            summary: "Los módulos DIMM superan el umbral térmico seguro (>= 58 °C advertencia / >= 65 °C crítico).",
+            steps: &[
+                "Mejora el flujo de aire directo sobre las ranuras de RAM (ventiladores frontales/superiores).",
+                "Revisa en BIOS que los voltajes XMP/EXPO (VDD/VDDQ) no estén sobredimensionados.",
+                "Evita acumular calor de la GPU sobre los DIMMs bajo carga prolongada.",
+            ],
+        },
+        (Language::En, ActionGuideId::RamTempHigh) => ActionGuideContent {
+            title: "High RAM module temperature",
+            summary: "Memory DIMM thermal sensors exceeded safe thresholds (>= 58 °C warning / >= 65 °C critical).",
+            steps: &[
+                "Improve direct case airflow across the DIMM slots (front/top fans).",
+                "Verify XMP/EXPO voltages (VDD/VDDQ) in BIOS are not excessively high.",
+                "Reduce trapped GPU exhaust heat around the memory area during long loads.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::DiskSpaceLow) => ActionGuideContent {
+            title: "Poco espacio libre en el disco del sistema",
+            summary: "La unidad del sistema dispone de menos del 12 % libre (o < 5 % crítico), lo que degrada el rendimiento de Windows y SSD.",
+            steps: &[
+                "Ejecuta el perfil Estándar (o Profundo para limpiar WinSxS) en Limpia Windows.",
+                "Vacía Descargas, Papelera y desinstala juegos o programas grandes sin uso.",
+                "Intenta mantener siempre al menos un 15 % libre en la unidad del sistema y pulsa ↻.",
+            ],
+        },
+        (Language::En, ActionGuideId::DiskSpaceLow) => ActionGuideContent {
+            title: "Low free space on system drive",
+            summary: "The OS drive has under 12% free space (or < 5% critical), slowing Windows and SSD wear-leveling.",
+            steps: &[
+                "Run the Standard profile (or Deep profile for WinSxS cleanup) in Limpia Windows.",
+                "Clear Downloads, Recycle Bin, and uninstall unused large apps or games.",
+                "Keep at least 15% free space on the system drive and click ↻.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::NtfsDirtyVolume) => ActionGuideContent {
+            title: "Volumen NTFS con errores pendientes (bit dirty)",
+            summary: "fsutil detectó al menos un volumen NTFS marcado para comprobación de integridad.",
+            steps: &[
+                "Abre Terminal/CMD como Administrador y ejecuta: chkdsk X: /f (sustituye X por la unidad afectada).",
+                "Si es la unidad C:, acepta programarlo para el próximo reinicio (S) y reinicia Windows.",
+                "Al volver, ejecuta la tarea 8 o pulsa ↻ para confirmar que el volumen queda limpio.",
+            ],
+        },
+        (Language::En, ActionGuideId::NtfsDirtyVolume) => ActionGuideContent {
+            title: "NTFS volume marked dirty",
+            summary: "fsutil reported an NTFS volume flagged for filesystem consistency repair.",
+            steps: &[
+                "Open an elevated Terminal/CMD and run: chkdsk X: /f (replace X with the affected drive letter).",
+                "For C:, confirm scheduling on next reboot (Y) and restart Windows.",
+                "Re-run task 8 after restarting to confirm the volume is clean.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::FirewallInactive) => ActionGuideContent {
+            title: "Firewall de Windows (mpssvc) detenido",
+            summary: "La comprobación de servicio indicó que mpssvc no está en ejecución.",
+            steps: &[
+                "Pulsa Win+R, escribe services.msc y busca «Firewall de Windows Defender».",
+                "Asegúrate de que su tipo de inicio sea Automático y pulsa Iniciar.",
+                "Si usas un firewall de terceros intencionadamente, verifica que su protección esté activa.",
+            ],
+        },
+        (Language::En, ActionGuideId::FirewallInactive) => ActionGuideContent {
+            title: "Windows Firewall service (mpssvc) not running",
+            summary: "The service status check reported that mpssvc is stopped or unavailable.",
+            steps: &[
+                "Press Win+R, run services.msc, and locate \"Windows Defender Firewall\".",
+                "Ensure Startup Type is set to Automatic and click Start.",
+                "If you intentionally rely on a third-party firewall, verify its protection is active.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::CorruptFiles) => ActionGuideContent {
+            title: "Archivos personales dañados detectados",
+            summary: "El escáner de integridad (tarea 12) encontró archivos con cabeceras o estructura corrupta.",
+            steps: &[
+                "Abre la carpeta logs (desde Opciones) y consulta el último Informe_*.log buscando líneas «DAÑADO:».",
+                "Restaura esos archivos desde copia de seguridad, nube o vuelve a descargarlos.",
+                "Vuelve a ejecutar la tarea 12 para confirmar 0 archivos dañados.",
+            ],
+        },
+        (Language::En, ActionGuideId::CorruptFiles) => ActionGuideContent {
+            title: "Corrupted personal files detected",
+            summary: "The integrity scanner (task 12) detected files with invalid headers or malformed structure.",
+            steps: &[
+                "Open the logs folder (via Options) and inspect the latest Informe_*.log for \"CORRUPT:\" lines.",
+                "Restore affected files from backup/cloud or re-download them.",
+                "Re-run task 12 to confirm 0 corrupted files.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::LastRunErrors) => ActionGuideContent {
+            title: "Errores reales en la última ejecución",
+            summary: "Al menos una tarea de reparación devolvió un código de error real.",
+            steps: &[
+                "Abre el Registro de actividad o el último informe en logs\\ y localiza las líneas [ERROR].",
+                "Asegúrate de ejecutar Limpia Windows como Administrador y con conexión a internet (necesaria para DISM).",
+                "Si hubo un reinicio pendiente, reinicia Windows primero y vuelve a ejecutar el mantenimiento.",
+            ],
+        },
+        (Language::En, ActionGuideId::LastRunErrors) => ActionGuideContent {
+            title: "Errors in last maintenance run",
+            summary: "One or more repair tasks exited with a real error code.",
+            steps: &[
+                "Inspect the Activity Log or latest report in logs\\ for [ERROR] entries.",
+                "Ensure Limpia Windows is running as Administrator with internet access (required by DISM).",
+                "Restart Windows if updates were pending, then re-run maintenance.",
+            ],
+        },
+
+        // Guías para avisos operativos benignos (NO degradan el estado global del sistema)
+        (Language::Es, ActionGuideId::OperationalSoftwareDistribution) => ActionGuideContent {
+            title: "SoftwareDistribution en uso (aviso operativo T05)",
+            summary: "Windows Update mantenía bloqueada la carpeta mientras se intentaba renovar su caché. Los servicios se restauraron con seguridad y esto NO indica fallo del sistema.",
+            steps: &[
+                "Abre Configuración -> Windows Update y espera a que termine cualquier descarga/instalación en curso (o pulsa «Pausar 1 semana» temporalmente).",
+                "Si el bloqueo persiste, reinicia Windows para liberar el identificador de archivo.",
+                "Vuelve a ejecutar el perfil Estándar (o solo la tarea 5) para renovar la caché.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalSoftwareDistribution) => ActionGuideContent {
+            title: "SoftwareDistribution in use (T05 operational notice)",
+            summary: "Windows Update held a file lock while refreshing its cache. Services were safely restored and this does NOT indicate a system health fault.",
+            steps: &[
+                "Open Settings -> Windows Update and wait for any active download/install to finish (or temporarily pause updates).",
+                "If the lock persists, restart Windows to release the open file handle.",
+                "Re-run the Standard profile (or task 5 alone) to refresh the cache.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalRecycleBin) => ActionGuideContent {
+            title: "Aviso al vaciar la Papelera (T04)",
+            summary: "Algún elemento de la Papelera estaba bloqueado o protegido por permisos temporales.",
+            steps: &[
+                "Cierra ventanas del Explorador de archivos que puedan mantener un archivo abierto.",
+                "Vacía manualmente la Papelera desde el escritorio o reintenta la tarea 4.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalRecycleBin) => ActionGuideContent {
+            title: "Recycle Bin notice (T04)",
+            summary: "One or more Recycle Bin items were temporarily locked or protected.",
+            steps: &[
+                "Close any File Explorer windows holding handles inside the Recycle Bin.",
+                "Empty the Recycle Bin manually from the desktop or re-run task 4.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalDns) => ActionGuideContent {
+            title: "Aviso al limpiar la caché DNS (T04)",
+            summary: "ipconfig /flushdns devolvió un código distinto de 0 (p. ej. servicio Cliente DNS inactivo).",
+            steps: &[
+                "Comprueba en services.msc que el servicio «Cliente DNS» (Dnscache) esté en ejecución.",
+                "Reintenta la tarea 4 tras verificar la conectividad de red.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalDns) => ActionGuideContent {
+            title: "DNS cache flush notice (T04)",
+            summary: "ipconfig /flushdns exited with a non-zero status (e.g. DNS Client service inactive).",
+            steps: &[
+                "Check services.msc to verify the \"DNS Client\" (Dnscache) service is running.",
+                "Re-run task 4 after verifying network connectivity.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalTrim) => ActionGuideContent {
+            title: "Aviso al ejecutar TRIM en disco (T06)",
+            summary: "defrag.exe /L no pudo optimizar alguna unidad (p. ej. unidad externa o controlador sin TRIM).",
+            steps: &[
+                "Verifica que la unidad sea un SSD interno conectado con controlador AHCI/NVMe estándar.",
+                "Asegúrate de que el servicio «Optimizar unidades» (defragsvc) no esté deshabilitado.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalTrim) => ActionGuideContent {
+            title: "SSD TRIM notice (T06)",
+            summary: "defrag.exe /L could not trim a volume (e.g. external enclosure or unsupported controller).",
+            steps: &[
+                "Verify the target drive is an internal SSD using standard AHCI/NVMe drivers.",
+                "Ensure the \"Optimize Drives\" (defragsvc) service is not disabled.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalRegBackup) => ActionGuideContent {
+            title: "Aviso en respaldo del Registro (T07)",
+            summary: "reg.exe devolvió una advertencia al exportar FirewallPolicy.",
+            steps: &[
+                "Ejecuta Limpia Windows como Administrador.",
+                "Comprueba que la carpeta logs\\ tenga permisos de escritura y espacio libre.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalRegBackup) => ActionGuideContent {
+            title: "Registry backup notice (T07)",
+            summary: "reg.exe reported a warning while exporting FirewallPolicy.",
+            steps: &[
+                "Run Limpia Windows as Administrator.",
+                "Verify the logs\\ directory is writable and has free disk space.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalDriveQuery) => ActionGuideContent {
+            title: "No se pudo consultar un volumen NTFS (T08)",
+            summary: "fsutil dirty query no pudo acceder a una de las unidades fijas.",
+            steps: &[
+                "Ejecuta Limpia Windows con permisos de Administrador.",
+                "Verifica si la unidad está bloqueada por BitLocker o desconectada.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalDriveQuery) => ActionGuideContent {
+            title: "Could not query NTFS volume (T08)",
+            summary: "fsutil dirty query could not access one of the fixed volumes.",
+            steps: &[
+                "Run Limpia Windows with Administrator privileges.",
+                "Check whether the drive is locked by BitLocker or offline.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalSfc) => ActionGuideContent {
+            title: "Aviso en comprobación SFC (T11)",
+            summary: "sfc /scannow finalizó con un código informativo o reparaciones pendientes de reinicio.",
+            steps: &[
+                "Reinicia Windows si acabas de aplicar actualizaciones o DISM.",
+                "Consulta C:\\Windows\\Logs\\CBS\\CBS.log si el aviso se repite tras reiniciar.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalSfc) => ActionGuideContent {
+            title: "SFC scan notice (T11)",
+            summary: "sfc /scannow finished with an informational status or pending reboot repairs.",
+            steps: &[
+                "Restart Windows if updates or DISM repairs were recently applied.",
+                "Inspect C:\\Windows\\Logs\\CBS\\CBS.log if the warning repeats after restarting.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalWmi) => ActionGuideContent {
+            title: "Aviso en repositorio WMI (T11)",
+            summary: "winmgmt informó de una advertencia al verificar el repositorio.",
+            steps: &[
+                "Reinicia Windows y vuelve a ejecutar la tarea 11 si persiste el aviso.",
+                "Revisa que el servicio «Instrumental de administración de Windows» (winmgmt) no esté deshabilitado.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalWmi) => ActionGuideContent {
+            title: "WMI repository notice (T11)",
+            summary: "winmgmt reported a warning while verifying the WMI repository.",
+            steps: &[
+                "Restart Windows and re-run task 11 if the warning persists.",
+                "Ensure the \"Windows Management Instrumentation\" (winmgmt) service is enabled.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalAdminRequired) => ActionGuideContent {
+            title: "Tarea omitida por falta de permisos de Administrador",
+            summary: "Una tarea de sistema requiere elevación UAC para ejecutarse.",
+            steps: &[
+                "Cierra Limpia Windows y ejecútalo con clic derecho -> «Ejecutar como administrador».",
+                "Vuelve a iniciar el perfil seleccionado.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalAdminRequired) => ActionGuideContent {
+            title: "Task skipped: Administrator privileges required",
+            summary: "A system task requires UAC elevation to run.",
+            steps: &[
+                "Close Limpia Windows and launch it via right-click -> \"Run as administrator\".",
+                "Re-run the selected maintenance profile.",
+            ],
+        },
     }
 }
 
@@ -1965,11 +2779,50 @@ mod tests {
         assert_eq!(state_label(Language::En, SystemHealthState::Advertencia), "Warning");
         assert_eq!(state_label(Language::En, SystemHealthState::Critico), "Critical");
 
-        // Normalización defensiva contra cadenas "critical" en minúscula o inglés
+        // Normalización defensiva contra cadenas con acentos Unicode ("No Óptimo", "Crítico") o inglés
         assert_eq!(localize_state_token(Language::Es, "critical"), "Crítico");
         assert_eq!(localize_state_token(Language::Es, "Critical"), "Crítico");
         assert_eq!(localize_state_token(Language::En, "critical"), "Critical");
         assert_eq!(localize_state_token(Language::En, "Crítico"), "Critical");
+        assert_eq!(localize_state_token(Language::Es, "No Óptimo"), "No Óptimo");
+        assert_eq!(localize_state_token(Language::En, "No Óptimo"), "Suboptimal");
+        assert_eq!(localize_state_token(Language::Es, "Suboptimal"), "No Óptimo");
+
+        // Todas las guías de menú ⋮ existen y difieren entre ES y EN
+        let guides = [
+            ActionGuideId::RealPendingReboot,
+            ActionGuideId::RecentMinidumps,
+            ActionGuideId::CriticalEvents7d,
+            ActionGuideId::SsdSmartCritical,
+            ActionGuideId::SsdHealthCritical,
+            ActionGuideId::SsdHealthWear,
+            ActionGuideId::SsdMediaErrors,
+            ActionGuideId::SsdTempHigh,
+            ActionGuideId::GpuTempHigh,
+            ActionGuideId::CpuTempHigh,
+            ActionGuideId::RamTempHigh,
+            ActionGuideId::DiskSpaceLow,
+            ActionGuideId::NtfsDirtyVolume,
+            ActionGuideId::FirewallInactive,
+            ActionGuideId::CorruptFiles,
+            ActionGuideId::LastRunErrors,
+            ActionGuideId::OperationalSoftwareDistribution,
+            ActionGuideId::OperationalRecycleBin,
+            ActionGuideId::OperationalDns,
+            ActionGuideId::OperationalTrim,
+            ActionGuideId::OperationalRegBackup,
+            ActionGuideId::OperationalDriveQuery,
+            ActionGuideId::OperationalSfc,
+            ActionGuideId::OperationalWmi,
+            ActionGuideId::OperationalAdminRequired,
+        ];
+        for g in guides {
+            let es = action_guide_content(Language::Es, g);
+            let en = action_guide_content(Language::En, g);
+            assert!(!es.title.is_empty() && !es.summary.is_empty() && !es.steps.is_empty());
+            assert!(!en.title.is_empty() && !en.summary.is_empty() && !en.steps.is_empty());
+            assert_ne!(es.title, en.title);
+        }
     }
 
     #[test]
@@ -1989,6 +2842,18 @@ mod tests {
         assert_eq!(es.lang_auto, es.theme_auto);
         assert_eq!(en.lang_auto, en.theme_auto);
 
+        // Interfaz libre de menciones técnicas de implementación (Rust, Direct2D, etc.)
+        for forbidden in ["rust", "direct2d", "directwrite", "win32"] {
+            assert!(
+                !es.status_ready_suffix.to_ascii_lowercase().contains(forbidden),
+                "ES status_ready_suffix must not mention {forbidden}"
+            );
+            assert!(
+                !en.status_ready_suffix.to_ascii_lowercase().contains(forbidden),
+                "EN status_ready_suffix must not mention {forbidden}"
+            );
+        }
+
         // Perfiles rediseñados
         assert_eq!(profile_short(Language::Es, Profile::Basico), "Básico");
         assert_eq!(profile_short(Language::Es, Profile::Estandar), "Estándar");
@@ -2001,6 +2866,36 @@ mod tests {
         assert!(!normal_msg.to_ascii_lowercase().contains("modo real"));
         assert!(!normal_msg.contains("modo simulado"));
         assert!(fmt_status_start_maint(Language::Es, true).contains("(modo simulado)"));
+
+        // Barra inferior tras refresco manual: separa inequívocamente SSD de estado global
+        let st_es = fmt_manual_refresh_status(
+            Language::Es,
+            "Samsung SSD 990 PRO 4TB",
+            "99%",
+            SystemHealthState::Advertencia,
+        );
+        assert_eq!(
+            st_es,
+            "Samsung SSD 990 PRO 4TB (99%) · Estado del sistema: Advertencia"
+        );
+        assert!(!st_es.contains("99% · Crítico"));
+
+        let st_en = fmt_manual_refresh_status(
+            Language::En,
+            "Samsung SSD 990 PRO 4TB",
+            "99%",
+            SystemHealthState::Advertencia,
+        );
+        assert_eq!(
+            st_en,
+            "Samsung SSD 990 PRO 4TB (99%) · System status: Warning"
+        );
+
+        // Pastilla de perfil dinámica calibrada con EMA sub-segundo
+        assert!(fmt_profile_areas(Language::Es, Profile::Basico, 0.56).ends_with("< 1 s"));
+        assert!(fmt_profile_areas(Language::En, Profile::Basico, 0.56).ends_with("< 1 s"));
+        assert!(fmt_profile_areas(Language::Es, Profile::Estandar, 17.3).ends_with("~17 s"));
+        assert!(fmt_profile_areas(Language::En, Profile::Profundo, 396.8).ends_with("~7 min"));
     }
 
     #[test]

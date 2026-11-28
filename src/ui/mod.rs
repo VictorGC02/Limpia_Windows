@@ -40,23 +40,25 @@ use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
     JobKind, LogLevel, Profile, RunOutcome, WorkerEvent, TASK_KEYS,
 };
+use crate::eta::{format_activity_running_label, format_status_right_running, MIN_STAGE_SEC};
 use crate::hardware::{
-    collect_system_specs_localized, format_disk_card_label, scan_all_disks_smart_localized,
-    select_primary_ssd, TelemetrySampler,
+    collect_system_specs_localized, format_disk_card_label, install_pawnio_official,
+    is_pawnio_installed, scan_all_disks_smart_localized, select_primary_ssd,
+    should_show_pawnio_prompt, PawnIoInstallOutcome, TelemetrySampler,
 };
 use crate::i18n::{
-    fmt_cancelled_status, fmt_diag_exported, fmt_smart_purge_result, fmt_status_start_maint,
-    fmt_status_start_opt, state_label, tr, LanguagePreference, LogMessage,
+    fmt_cancelled_status, fmt_diag_exported, fmt_manual_refresh_status, fmt_smart_purge_result,
+    fmt_status_start_maint, fmt_status_start_opt, state_label, tr, LanguagePreference, LogMessage,
 };
 use crate::metrics::{
     current_timestamp_compact, current_timestamp_iso, save_metrics, save_settings,
-    smart_purge_artifacts, ThemeMode,
+    smart_purge_artifacts, EtaRunRecord, NvmeLifetimeSnapshot, ThemeMode,
 };
 use crate::ui::layout::Layout;
 use crate::ui::renderer::D2DRenderer;
 use crate::ui::state::{
-    AppState, HitId, HwProbeMode, HwProbeResult, PendingAction, RunVisualState, ScrollDrag,
-    ScrollKind,
+    ActionFlyoutKind, AppState, HitId, HwProbeMode, HwProbeResult, PawnIoModalStatus,
+    PendingAction, RunVisualState, ScrollDrag, ScrollKind,
 };
 use crate::ui::theme::apply_dwm_window_theme;
 use crate::{APP_VERSION, WINDOW_CLASS, WINDOW_TITLE};
@@ -79,14 +81,14 @@ impl AppWindow {
     fn new(hwnd: HWND, dpi: f32) -> Result<Self> {
         let state = AppState::new(dpi / 96.0);
         let renderer = D2DRenderer::new(dpi)?;
-        let layout = Layout::compute(&state, 1060.0, 760.0);
+        let layout = Layout::compute(&state, 1060.0, 820.0);
         Ok(Self {
             hwnd,
             state,
             renderer,
             layout,
             width_px: 1060,
-            height_px: 760,
+            height_px: 820,
             tracking_mouse: false,
         })
     }
@@ -114,7 +116,7 @@ impl AppWindow {
             .page_scroll_y
             .clamp(0.0, self.state.page_max_scroll);
 
-        if self.state.log_anim > 0.005 {
+        if self.state.log_tr.is_visible() {
             let total_log_h = (self.state.log_lines.len() as f32) * 20.0 + 16.0;
             self.state.log_max_scroll = (total_log_h - l0.log_viewport.h).max(0.0);
             if self.state.log_auto_scroll {
@@ -137,7 +139,7 @@ impl AppWindow {
             self.state.log_max_scroll = 0.0;
         }
 
-        if self.state.changelog_open || self.state.changelog_anim > 0.005 {
+        if self.state.changelog_open || self.state.changelog_tr.is_visible() {
             self.state.changelog_max_scroll =
                 (l0.changelog_content_h - l0.changelog_viewport.h).max(0.0);
             self.state.changelog_scroll_target = self
@@ -150,6 +152,19 @@ impl AppWindow {
                 .clamp(0.0, self.state.changelog_max_scroll);
         }
 
+        if self.state.active_flyout.is_some() || self.state.flyout_tr.is_visible() {
+            self.state.flyout_max_scroll =
+                (l0.action_flyout_content_h - l0.action_flyout_viewport.h).max(0.0);
+            self.state.flyout_scroll_target = self
+                .state
+                .flyout_scroll_target
+                .clamp(0.0, self.state.flyout_max_scroll);
+            self.state.flyout_scroll_y = self
+                .state
+                .flyout_scroll_y
+                .clamp(0.0, self.state.flyout_max_scroll);
+        }
+
         self.layout = Layout::compute(&self.state, w, h);
     }
 
@@ -159,29 +174,38 @@ impl AppWindow {
         }
     }
 
-    /// Hilo de telemetría nativa en segundo plano (CPU, RAM, Disco IOCTL persistente, GPU PDH):
-    /// - 4 Hz (250 ms) mientras la ventana es visible para capturar picos con fluidez y alimentar
-    ///   las barras amortiguadas críticamente a 240 Hz.
-    /// - 1 Hz (1000 ms) automático al minimizar para consumo prácticamente nulo en segundo plano.
+    /// Hilo de telemetría en segundo plano (CPU, RAM, Disco, GPU y sensores térmicos):
+    /// - 1 Hz (1000 ms) mientras la ventana es visible para minimizar la carga de CPU manteniendo
+    ///   las lecturas actualizadas y fluidas.
+    /// - 0.5 Hz (2000 ms) automático al minimizar para consumo prácticamente nulo en segundo plano.
     fn spawn_telemetry_worker(&mut self) {
         let (tx, rx) = mpsc::channel();
         let trigger = Arc::new(AtomicBool::new(false));
+        let reload_pawnio = Arc::new(AtomicBool::new(false));
+        let sim_no_pawnio = Arc::new(AtomicBool::new(self.state.dev_sim_no_pawnio));
         let stop = Arc::new(AtomicBool::new(false));
         let minimized = Arc::new(AtomicBool::new(false));
         let trigger_w = Arc::clone(&trigger);
+        let reload_w = Arc::clone(&reload_pawnio);
+        let sim_w = Arc::clone(&sim_no_pawnio);
         let stop_w = Arc::clone(&stop);
         let minimized_w = Arc::clone(&minimized);
         let hwnd_raw = self.hwnd.0 as isize;
 
         self.state.telemetry_rx = Some(rx);
         self.state.telemetry_trigger = Some(trigger);
+        self.state.telemetry_reload_pawnio = Some(reload_pawnio);
+        self.state.telemetry_sim_no_pawnio = Some(sim_no_pawnio);
         self.state.telemetry_stop = Some(stop);
         self.state.window_minimized = Some(minimized);
 
         std::thread::spawn(move || {
-            let mut sampler = TelemetrySampler::new();
+            let mut sampler = TelemetrySampler::new(sim_w.load(Ordering::Relaxed));
             std::thread::sleep(Duration::from_millis(160));
             while !stop_w.load(Ordering::Relaxed) {
+                if reload_w.swap(false, Ordering::SeqCst) {
+                    sampler.reload_pawnio(sim_w.load(Ordering::Relaxed));
+                }
                 let sample = sampler.sample();
                 if tx.send(sample).is_err() {
                     break;
@@ -196,17 +220,21 @@ impl AppWindow {
                         );
                     }
                 }
-                // Visible: 5 * 50 ms = 250 ms (4 Hz) | Minimizada: 20 * 50 ms = 1000 ms (1 Hz)
+                // Visible: 10 * 100 ms = 1000 ms (1 Hz) | Minimizada: 20 * 100 ms = 2000 ms (0.5 Hz)
                 let slices = if minimized_w.load(Ordering::Relaxed) {
                     20
                 } else {
-                    5
+                    10
                 };
                 for _ in 0..slices {
-                    if stop_w.load(Ordering::Relaxed) || trigger_w.swap(false, Ordering::SeqCst) {
+                    if stop_w.load(Ordering::Relaxed) || reload_w.load(Ordering::Relaxed) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    if trigger_w.swap(false, Ordering::SeqCst) {
+                        sampler.rediscover_ram_sensors();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         });
@@ -216,6 +244,26 @@ impl AppWindow {
         if let Some(trig) = &self.state.telemetry_trigger {
             trig.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn start_pawnio_install(&mut self) {
+        if self.state.pawnio_install_busy {
+            return;
+        }
+        self.state.pawnio_install_busy = true;
+        self.state.pawnio_modal_status = Some(PawnIoModalStatus::Installing);
+        self.state.shimmer_phase = -0.45;
+        let (tx, rx) = mpsc::channel();
+        self.state.pawnio_install_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = install_pawnio_official();
+            let _ = tx.send(outcome);
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
+        });
+        self.invalidate();
     }
 
     fn spawn_hw_probe(&mut self, mode: HwProbeMode) {
@@ -237,6 +285,7 @@ impl AppWindow {
         }
         let lang = self.state.lang();
         let s = tr(lang);
+        let thermal_ctx = self.state.current_thermal_context();
         if matches!(
             mode,
             HwProbeMode::QuickCheck | HwProbeMode::Manual | HwProbeMode::ForceDev
@@ -256,6 +305,7 @@ impl AppWindow {
             let primary_ssd = select_primary_ssd(&disks);
             let specs = collect_system_specs_localized(
                 primary_ssd.as_ref().map(|d| d.summary_line.as_str()),
+                &thermal_ctx,
                 lang,
             );
             let _ = tx.send(HwProbeResult {
@@ -301,6 +351,7 @@ impl AppWindow {
         self.state.options_open = false;
         self.state.changelog_open = false;
         self.state.profile_dropdown_open = false;
+        self.state.active_flyout = None;
         self.state.dev_error_test = false;
         self.state.background_mode = false;
 
@@ -341,7 +392,11 @@ impl AppWindow {
         self.state.log_scroll_y = 0.0;
         self.state.log_scroll_target = 0.0;
         self.state.log_auto_scroll = true;
-        self.state.eta.configure_plan(&stages);
+        self.state.eta.configure_plan_with_stats(
+            &stages,
+            &self.state.metrics.eta_metrics.per_task,
+            sim,
+        );
         self.state.eta.set_background_mode(false);
         self.state.run_state = RunVisualState::Running;
         self.state.progress_target = 0.0;
@@ -350,7 +405,8 @@ impl AppWindow {
         self.state.eta_text = s.status_eta_calc.to_string();
         self.state.activity_text = s.activity_starting.to_string();
         self.state.status_text = start_status;
-        self.state.status_right_text = format!("00:00 · {}", s.status_eta_calc);
+        // Sin duplicación de ETA: la barra inferior derecha muestra exclusivamente el tiempo transcurrido
+        self.state.status_right_text = "00:00".to_string();
         self.state.current_stage = None;
         self.state.current_step_idx = 0;
         self.state.current_total_steps = 0;
@@ -375,6 +431,8 @@ impl AppWindow {
             simulation_mode: sim,
             verbose: self.state.verbose,
             cpu_load_pct: self.state.telemetry.cpu_sustained_pct,
+            initial_eta_sec: self.state.eta.initial_planned_sec(),
+            thermal_ctx: self.state.current_thermal_context(),
             lang,
             paths: self.state.paths.clone(),
         };
@@ -464,12 +522,106 @@ impl AppWindow {
             .task_durations_ema
             .get(key)
             .copied()
-            .unwrap_or(5.0);
+            .unwrap_or(1.0);
         if sim {
-            base.min(2.0)
+            base.clamp(MIN_STAGE_SEC, 1.5)
         } else {
-            base.max(1.0)
+            base.max(MIN_STAGE_SEC)
         }
+    }
+
+    fn apply_specs_to_metrics(&mut self) {
+        let specs = &self.state.specs;
+        self.state.metrics.pending_reboot_count = specs.real_pending_reboot_enums.len() as i32;
+        self.state.metrics.pending_reboot_reasons = specs.pending_reboot_reasons.clone();
+        self.state.metrics.reboot_diagnostics.real_pending_reboot_reasons =
+            specs.pending_reboot_reasons.clone();
+        self.state.metrics.reboot_diagnostics.real_pending_reboot_keys = specs
+            .real_pending_reboot_enums
+            .iter()
+            .map(|r| r.canonical_key().to_string())
+            .collect();
+        self.state
+            .metrics
+            .reboot_diagnostics
+            .informational_pending_file_renames_count =
+            specs.informational_pending_file_renames_count;
+
+        self.state.metrics.minidump_count = specs.minidumps.total;
+        self.state.metrics.stability_diagnostics.minidumps_total = specs.minidumps.total;
+        self.state.metrics.stability_diagnostics.minidumps_recent48h = specs.minidumps.recent_48h;
+        self.state.metrics.stability_diagnostics.minidumps_recent7d = specs.minidumps.recent_7d;
+        self.state
+            .metrics
+            .stability_diagnostics
+            .latest_minidump_age_days = specs.minidumps.latest_age_days;
+
+        self.state
+            .metrics
+            .stability_diagnostics
+            .recent_critical_events48h = specs.event_log_7d.critical_system_48h;
+        self.state
+            .metrics
+            .stability_diagnostics
+            .recent_critical_events7d = specs.event_log_7d.critical_system_7d;
+        self.state
+            .metrics
+            .stability_diagnostics
+            .top_critical_event_source = specs.event_log_7d.top_critical_source.clone();
+        self.state
+            .metrics
+            .stability_diagnostics
+            .recent_app_crashes7d = specs.event_log_7d.app_crashes_7d;
+        self.state.metrics.recent_critical_events7d =
+            specs.event_log_7d.critical_system_7d.unwrap_or(0);
+        self.state.metrics.recent_app_crashes7d = specs.event_log_7d.app_crashes_7d.unwrap_or(0);
+        if specs.firewall_service_ok.is_some() {
+            self.state.metrics.stability_diagnostics.firewall_service_ok =
+                specs.firewall_service_ok;
+        }
+
+        self.state.metrics.system_drive_free_pct = specs.system_drive_free_pct;
+        self.state.metrics.hardware_snapshot.volumes = specs.volumes.clone();
+    }
+
+    fn apply_primary_ssd_to_state(&mut self, ssd: &crate::hardware::DiskSmartSummary) {
+        let s = tr(self.state.lang());
+        self.state.telemetry.ssd_health_pct = ssd.health_pct;
+        self.state.telemetry.ssd_temp_c = ssd.temp_c;
+        self.state.telemetry.ssd_temp_source = ssd.source_method.clone();
+        self.state.telemetry.disk_model_label =
+            format_disk_card_label(&ssd.model, ssd.capacity_bytes, s.hw_disk_fallback);
+
+        if let Some(pct) = ssd.health_pct {
+            self.state.metrics.ssd_health_pct = i32::from(pct);
+        }
+        if let Some(tc) = ssd.temp_c {
+            self.state.metrics.ssd_temp_c = tc;
+            self.state.metrics.thermal.ssd_temp_c = Some(tc);
+        }
+        if let Some(ref src) = ssd.source_method {
+            self.state.metrics.thermal.ssd_temp_source = Some(src.clone());
+        }
+        if let Some(w) = ssd.wear_pct {
+            self.state.metrics.ssd_wear_pct = i32::from(w);
+        }
+        self.state.metrics.ssd_critical_warning = i32::from(ssd.critical_warning);
+        self.state.metrics.ssd_media_errors = ssd.media_errors as i64;
+        self.state.metrics.ssd_model = ssd.model.clone();
+
+        let tb_written = ssd
+            .bytes_written
+            .map(|b| ((b / 1_000_000_000_000.0) * 100.0).round() / 100.0);
+        self.state.metrics.hardware_snapshot.nvme_lifetime = Some(NvmeLifetimeSnapshot {
+            model: ssd.model.clone(),
+            power_on_hours: ssd.power_on_hours,
+            tb_written,
+            wear_pct: ssd.wear_pct,
+            available_spare_pct: ssd.available_spare,
+            media_errors: ssd.media_errors,
+            critical_warning: ssd.critical_warning,
+            source_method: ssd.source_method.clone(),
+        });
     }
 
     fn drain_background_channels(&mut self) {
@@ -477,7 +629,7 @@ impl AppWindow {
         let lang = self.state.lang();
         let s = tr(lang);
 
-        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH a 4 Hz) desde hilo en segundo plano
+        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH/NVML, PawnIO a 4 Hz)
         let mut latest_tel = None;
         if let Some(rx) = &self.state.telemetry_rx {
             while let Ok(sample) = rx.try_recv() {
@@ -485,10 +637,71 @@ impl AppWindow {
             }
         }
         if let Some(mut t) = latest_tel {
+            let prev_alerts = (
+                self.state.has_cpu_temp_alert(),
+                self.state.has_ram_temp_alert(),
+                self.state.has_gpu_temp_alert(),
+                self.state.telemetry.pawnio_available,
+            );
             t.ssd_health_pct = self.state.telemetry.ssd_health_pct;
             t.ssd_temp_c = self.state.telemetry.ssd_temp_c;
+            t.ssd_temp_source = self.state.telemetry.ssd_temp_source.clone();
             t.disk_model_label = self.state.telemetry.disk_model_label.clone();
+            self.state.session_hw.record(&t);
             self.state.telemetry = t;
+            self.state
+                .session_hw
+                .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
+            let next_alerts = (
+                self.state.has_cpu_temp_alert(),
+                self.state.has_ram_temp_alert(),
+                self.state.has_gpu_temp_alert(),
+                self.state.telemetry.pawnio_available,
+            );
+            if next_alerts != prev_alerts {
+                self.state.refresh_health_evaluation();
+            }
+            dirty = true;
+        }
+
+        // 0B. Resultado de instalación opcional de PawnIO en hilo secundario (con recarga en caliente)
+        let pawnio_done = if let Some(rx) = &self.state.pawnio_install_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(outcome) = pawnio_done {
+            self.state.pawnio_install_rx = None;
+            self.state.pawnio_install_busy = false;
+            match outcome {
+                PawnIoInstallOutcome::Installed => {
+                    self.state.pawnio_modal_status = Some(PawnIoModalStatus::InstalledOk);
+                    self.state.dev_sim_no_pawnio = false;
+                    if let Some(sim_f) = &self.state.telemetry_sim_no_pawnio {
+                        sim_f.store(false, Ordering::SeqCst);
+                    }
+                    if let Some(rel) = &self.state.telemetry_reload_pawnio {
+                        rel.store(true, Ordering::SeqCst);
+                    }
+                    self.trigger_telemetry_now();
+                    self.spawn_hw_probe(HwProbeMode::Boot);
+                    self.state
+                        .push_log_msg(LogLevel::Ok, LogMessage::PawnIoInstalledHotReloaded);
+                    self.state.status_text = s.pawnio_installed_ok.to_string();
+                }
+                PawnIoInstallOutcome::InstalledNeedsReboot => {
+                    self.state.pawnio_modal_status = Some(PawnIoModalStatus::InstalledNeedsReboot);
+                    self.state
+                        .push_log_msg(LogLevel::Warn, LogMessage::PawnIoInstallNeedsReboot);
+                    self.state.status_text = s.pawnio_installed_reboot.to_string();
+                }
+                PawnIoInstallOutcome::OpenedBrowserFallback(detail) => {
+                    self.state.pawnio_modal_status = Some(PawnIoModalStatus::BrowserFallback);
+                    self.state
+                        .push_log_msg(LogLevel::Warn, LogMessage::PawnIoInstallFallback { detail });
+                    self.state.status_text = s.pawnio_fallback_browser.to_string();
+                }
+            }
             dirty = true;
         }
 
@@ -509,33 +722,13 @@ impl AppWindow {
                 }
             }
             self.state.specs = res.specs;
-            self.state.metrics.pending_reboot_count =
-                self.state.specs.pending_reboot_reasons.len() as i32;
-            self.state.metrics.pending_reboot_reasons =
-                self.state.specs.pending_reboot_reasons.clone();
-            self.state.metrics.minidump_count = self.state.specs.minidump_count;
-            self.state.metrics.system_drive_free_pct = self.state.specs.system_drive_free_pct;
+            self.apply_specs_to_metrics();
 
             if let Some(ssd) = res.primary_ssd {
-                self.state.telemetry.ssd_health_pct = ssd.health_pct;
-                self.state.telemetry.ssd_temp_c = ssd.temp_c;
-                self.state.telemetry.disk_model_label = format_disk_card_label(
-                    &ssd.model,
-                    ssd.capacity_bytes,
-                    s.hw_disk_fallback,
-                );
-                if let Some(pct) = ssd.health_pct {
-                    self.state.metrics.ssd_health_pct = i32::from(pct);
-                }
-                if let Some(tc) = ssd.temp_c {
-                    self.state.metrics.ssd_temp_c = tc;
-                }
-                if let Some(w) = ssd.wear_pct {
-                    self.state.metrics.ssd_wear_pct = i32::from(w);
-                }
-                self.state.metrics.ssd_critical_warning = i32::from(ssd.critical_warning);
-                self.state.metrics.ssd_media_errors = ssd.media_errors as i64;
-                self.state.metrics.ssd_model = ssd.model.clone();
+                self.apply_primary_ssd_to_state(&ssd);
+                self.state
+                    .session_hw
+                    .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
 
                 let _ = save_metrics(
                     &self.state.paths.metrics_path,
@@ -573,17 +766,22 @@ impl AppWindow {
                             .unwrap_or_else(|| s.nd.to_string()),
                     );
                 } else if res.mode == HwProbeMode::Manual && !self.state.is_running() {
-                    self.state.status_text = format!(
-                        "{} · {} · {}",
-                        self.state.telemetry.disk_model_label,
-                        ssd.health_pct
-                            .map(|p| format!("{p}%"))
-                            .unwrap_or_else(|| s.nd.to_string()),
-                        state_label(lang, self.state.health_state)
+                    let ssd_pct_txt = ssd
+                        .health_pct
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| s.nd.to_string());
+                    self.state.status_text = fmt_manual_refresh_status(
+                        lang,
+                        &self.state.telemetry.disk_model_label,
+                        &ssd_pct_txt,
+                        self.state.health_state,
                     );
                 }
                 self.state.primary_ssd = Some(ssd);
             } else {
+                self.state
+                    .session_hw
+                    .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
                 let _ = save_metrics(
                     &self.state.paths.metrics_path,
                     &mut self.state.metrics,
@@ -645,9 +843,17 @@ impl AppWindow {
                     self.state.stage_sub_pct = fraction_01;
                 }
                 WorkerEvent::StageComplete { key, actual_sec } => {
-                    if let Some(new_ema) = self.state.eta.complete_stage(&key, actual_sec) {
+                    if let Some(upd) = self.state.eta.complete_stage(&key, actual_sec) {
                         if !self.state.simulation_mode && self.state.eta.should_persist_ema() {
-                            self.state.metrics.task_durations_ema.insert(key, new_ema);
+                            self.state
+                                .metrics
+                                .task_durations_ema
+                                .insert(upd.key.clone(), upd.new_ema_sec);
+                            self.state
+                                .metrics
+                                .eta_metrics
+                                .per_task
+                                .insert(upd.key, upd.stats);
                         }
                     }
                 }
@@ -685,39 +891,66 @@ impl AppWindow {
                             primary_ssd,
                             specs,
                         } => {
+                            let metrics_update = *metrics_update;
                             let snap = self.state.eta.evaluate(0.0, 0.0, 0.01, true, lang);
                             self.state.progress_target = snap.progress_pct as f32;
                             self.state.eta_text = String::new();
                             self.state.specs = *specs;
-                            self.state.metrics.system_drive_free_pct =
-                                self.state.specs.system_drive_free_pct;
+                            self.apply_specs_to_metrics();
                             if let Some(ssd) = *primary_ssd {
-                                self.state.telemetry.ssd_health_pct = ssd.health_pct;
-                                self.state.telemetry.ssd_temp_c = ssd.temp_c;
-                                self.state.telemetry.disk_model_label = format_disk_card_label(
-                                    &ssd.model,
-                                    ssd.capacity_bytes,
-                                    s.hw_disk_fallback,
-                                );
-                                if let Some(p) = ssd.health_pct {
-                                    self.state.metrics.ssd_health_pct = i32::from(p);
-                                }
-                                if let Some(c) = ssd.temp_c {
-                                    self.state.metrics.ssd_temp_c = c;
-                                }
+                                self.apply_primary_ssd_to_state(&ssd);
                                 self.state.primary_ssd = Some(ssd);
                             }
 
-                            self.state.metrics.last_run_timestamp = metrics_update.timestamp;
+                            let op_warn_count = metrics_update.operational_warnings.len() as i32;
+                            self.state.metrics.last_run_timestamp =
+                                metrics_update.timestamp.clone();
                             self.state.metrics.last_run_mode = metrics_update.mode;
                             self.state.metrics.last_run_errors = metrics_update.errors;
-                            self.state.metrics.last_run_warnings = metrics_update.warnings;
-                            self.state.metrics.minidump_count = metrics_update.minidump_count;
+                            self.state.metrics.last_run_warnings = op_warn_count;
+                            self.state.metrics.stability_diagnostics.last_run_real_errors =
+                                metrics_update.errors;
+                            self.state
+                                .metrics
+                                .stability_diagnostics
+                                .last_run_operational_warnings =
+                                metrics_update.operational_warnings;
+                            self.state.metrics.stability_diagnostics.dirty_ntfs_volumes =
+                                metrics_update.dirty_ntfs_volumes;
+                            if metrics_update.firewall_service_ok.is_some() {
+                                self.state.metrics.stability_diagnostics.firewall_service_ok =
+                                    metrics_update.firewall_service_ok;
+                            }
                             if metrics_update.corrupt_files_count >= 0 {
                                 self.state.metrics.corrupt_files_count =
                                     metrics_update.corrupt_files_count;
                             }
+                            self.state
+                                .session_hw
+                                .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
+
                             if self.state.eta.should_persist_ema() {
+                                let abs_err = (metrics_update.actual_sec
+                                    - metrics_update.initial_eta_sec)
+                                    .abs();
+                                let rel_err_pct = if metrics_update.actual_sec > 0.05 {
+                                    (abs_err / metrics_update.actual_sec) * 100.0
+                                } else {
+                                    0.0
+                                };
+                                self.state.metrics.eta_metrics.record_run(EtaRunRecord {
+                                    timestamp: metrics_update.timestamp,
+                                    profile: metrics_update.profile_label,
+                                    eta_initial_sec: (metrics_update.initial_eta_sec * 100.0)
+                                        .round()
+                                        / 100.0,
+                                    actual_sec: (metrics_update.actual_sec * 100.0).round() / 100.0,
+                                    abs_error_sec: (abs_err * 100.0).round() / 100.0,
+                                    rel_error_pct: (rel_err_pct * 10.0).round() / 10.0,
+                                });
+                            }
+
+                            if !self.state.simulation_mode {
                                 let _ = save_metrics(
                                     &self.state.paths.metrics_path,
                                     &mut self.state.metrics,
@@ -788,21 +1021,12 @@ impl AppWindow {
                 .eta
                 .evaluate(total_sec, stage_sec, f64::from(dt_sec), false, lang);
             self.state.progress_target = snap.progress_pct as f32;
-            self.state.eta_text = snap.eta_display.clone();
+            // ETA único exclusivamente en la barra de progreso
+            self.state.eta_text = snap.eta_display;
 
             let mins = (total_sec as u64) / 60;
             let secs = (total_sec as u64) % 60;
             let elapsed = format!("{mins:02}:{secs:02}");
-            let tool_part = if self.state.active_tool_name.is_empty() {
-                String::new()
-            } else if self.state.active_tool_sub.is_empty() {
-                format!(" [{}]", self.state.active_tool_name)
-            } else {
-                format!(
-                    " [{} {}]",
-                    self.state.active_tool_name, self.state.active_tool_sub
-                )
-            };
             let stage_lbl = self
                 .state
                 .current_stage
@@ -814,9 +1038,13 @@ impl AppWindow {
                     )
                 })
                 .unwrap_or_else(|| tr(lang).activity_starting.to_string());
-            self.state.activity_text =
-                format!("{stage_lbl}{tool_part} · {elapsed} · {}", snap.eta_display);
-            self.state.status_right_text = format!("{elapsed} · {}", snap.eta_display);
+            // Pastilla Paso X/Y sin ETA ni temporizador duplicado; barra inferior derecha solo elapsed
+            self.state.activity_text = format_activity_running_label(
+                &stage_lbl,
+                &self.state.active_tool_name,
+                &self.state.active_tool_sub,
+            );
+            self.state.status_right_text = format_status_right_running(&elapsed);
         }
 
         if self.state.advance_animations(dt_sec) {
@@ -857,11 +1085,19 @@ impl AppWindow {
                 "cpuPct": self.state.telemetry.cpu_pct,
                 "cpuSustainedPct": self.state.telemetry.cpu_sustained_pct,
                 "cpuModel": &self.state.telemetry.cpu_model,
+                "cpuTempC": self.state.telemetry.cpu_temp_c,
+                "cpuTempSource": self.state.telemetry.cpu_temp_source,
                 "ramUsedGb": self.state.telemetry.ram_used_gb,
                 "ramTotalGb": self.state.telemetry.ram_total_gb,
+                "ramTempAvgC": self.state.telemetry.ram_temp_avg_c,
+                "ramDimmsTempC": &self.state.telemetry.ram_dimms_temp_c,
+                "ramTempSource": self.state.telemetry.ram_temp_source,
                 "gpuUsagePct": self.state.telemetry.gpu_usage_pct,
+                "gpuTempC": self.state.telemetry.gpu_temp_c,
+                "gpuTempSource": self.state.telemetry.gpu_temp_source,
                 "ssdHealthPct": self.state.telemetry.ssd_health_pct,
                 "ssdTempC": self.state.telemetry.ssd_temp_c,
+                "pawnIoAvailable": self.state.telemetry.pawnio_available,
             }
         });
         match serde_json::to_string_pretty(&diag)
@@ -949,6 +1185,7 @@ impl AppWindow {
             ScrollKind::Page => self.layout.page_scrollbar_thumb,
             ScrollKind::Log => self.layout.log_scrollbar_thumb,
             ScrollKind::Changelog => self.layout.changelog_scrollbar_thumb,
+            ScrollKind::Flyout => self.layout.action_flyout_scrollbar_thumb,
         };
         let grab_offset_y = (dip_y - thumb.y).clamp(0.0, thumb.h.max(1.0));
         self.state.drag_scroll = Some(ScrollDrag { kind, grab_offset_y });
@@ -991,6 +1228,15 @@ impl AppWindow {
                 self.state.changelog_scroll_y = pos;
                 self.state.changelog_scroll_target = pos;
             }
+            ScrollKind::Flyout => {
+                let track = self.layout.action_flyout_scrollbar_track;
+                let thumb = self.layout.action_flyout_scrollbar_thumb;
+                let travel = (track.h - thumb.h).max(1.0);
+                let frac = ((dip_y - drag.grab_offset_y - track.y) / travel).clamp(0.0, 1.0);
+                let pos = frac * self.state.flyout_max_scroll;
+                self.state.flyout_scroll_y = pos;
+                self.state.flyout_scroll_target = pos;
+            }
         }
         self.recompute_layout();
         self.invalidate();
@@ -1021,6 +1267,13 @@ impl AppWindow {
                 let frac = ((dip_y - track.y - thumb.h * 0.5) / travel).clamp(0.0, 1.0);
                 self.state.changelog_scroll_target = frac * self.state.changelog_max_scroll;
             }
+            ScrollKind::Flyout => {
+                let track = self.layout.action_flyout_scrollbar_track;
+                let thumb = self.layout.action_flyout_scrollbar_thumb;
+                let travel = (track.h - thumb.h).max(1.0);
+                let frac = ((dip_y - track.y - thumb.h * 0.5) / travel).clamp(0.0, 1.0);
+                self.state.flyout_scroll_target = frac * self.state.flyout_max_scroll;
+            }
         }
         self.invalidate();
     }
@@ -1038,13 +1291,52 @@ impl AppWindow {
             | HitId::LogScrollThumb
             | HitId::LogScrollTrack
             | HitId::ChangelogScrollThumb
-            | HitId::ChangelogScrollTrack => {}
+            | HitId::ChangelogScrollTrack
+            | HitId::ActionFlyoutScrollThumb
+            | HitId::ActionFlyoutScrollTrack => {}
+            HitId::HealthActionMenu => {
+                self.state.open_flyout(ActionFlyoutKind::Health);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::CpuTempWarnMenu => {
+                self.state.open_flyout(ActionFlyoutKind::CpuTemp);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::RamTempWarnMenu => {
+                self.state.open_flyout(ActionFlyoutKind::RamTemp);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::GpuTempWarnMenu => {
+                self.state.open_flyout(ActionFlyoutKind::GpuTemp);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::SsdAlertMenu => {
+                self.state.open_flyout(ActionFlyoutKind::SsdAlert);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::OperationalWarnMenu => {
+                self.state.open_flyout(ActionFlyoutKind::OperationalWarnings);
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::ActionFlyoutBody => {}
+            HitId::ActionFlyoutClose | HitId::ActionFlyoutScrim => {
+                self.state.active_flyout = None;
+                self.recompute_layout();
+                self.invalidate();
+            }
             HitId::BtnRefresh => {
                 self.trigger_telemetry_now();
                 self.spawn_hw_probe(HwProbeMode::Manual);
             }
             HitId::BtnOptions => {
                 self.state.profile_dropdown_open = false;
+                self.state.active_flyout = None;
                 self.state.changelog_open = false;
                 self.state.options_open = !self.state.options_open;
                 self.recompute_layout();
@@ -1073,6 +1365,22 @@ impl AppWindow {
             }
             HitId::DevVerbose => {
                 self.state.verbose = !self.state.verbose;
+                self.invalidate();
+            }
+            HitId::DevSimNoPawnIo => {
+                self.state.dev_sim_no_pawnio = !self.state.dev_sim_no_pawnio;
+                if let Some(sim_f) = &self.state.telemetry_sim_no_pawnio {
+                    sim_f.store(self.state.dev_sim_no_pawnio, Ordering::SeqCst);
+                }
+                if let Some(rel) = &self.state.telemetry_reload_pawnio {
+                    rel.store(true, Ordering::SeqCst);
+                }
+                self.trigger_telemetry_now();
+                if self.state.dev_sim_no_pawnio && !self.state.settings.pawnio_prompt_dismissed {
+                    self.state.pawnio_modal_status = None;
+                    self.state.pawnio_modal_open = true;
+                }
+                self.recompute_layout();
                 self.invalidate();
             }
             HitId::DevOpenLogs | HitId::OptOpenLogs => {
@@ -1149,7 +1457,10 @@ impl AppWindow {
                 self.request_start_job(PendingAction::Maintenance);
             }
             // Options Modal
-            HitId::OptionsCardBody | HitId::ConfirmCardBody | HitId::ChangelogCardBody => {}
+            HitId::OptionsCardBody
+            | HitId::ConfirmCardBody
+            | HitId::ChangelogCardBody
+            | HitId::PawnIoCardBody => {}
             HitId::OptionsClose | HitId::OptionsScrim => {
                 self.state.options_open = false;
                 self.recompute_layout();
@@ -1193,6 +1504,13 @@ impl AppWindow {
                 self.state.options_open = false;
                 self.toggle_dev_tools();
             }
+            HitId::OptInstallPawnIo => {
+                self.state.options_open = false;
+                self.state.pawnio_modal_status = None;
+                self.state.pawnio_modal_open = true;
+                self.recompute_layout();
+                self.invalidate();
+            }
             // Changelog Modal
             HitId::ChangelogClose | HitId::ChangelogScrim => {
                 self.state.changelog_open = false;
@@ -1210,6 +1528,24 @@ impl AppWindow {
                     self.launch_job(act);
                 }
             }
+            // PawnIO Setup Modal
+            HitId::PawnIoClose | HitId::PawnIoLater | HitId::PawnIoScrim => {
+                if !self.state.pawnio_install_busy {
+                    self.state.pawnio_modal_open = false;
+                    let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                    self.recompute_layout();
+                    self.invalidate();
+                }
+            }
+            HitId::PawnIoDismissChk => {
+                self.state.settings.pawnio_prompt_dismissed =
+                    !self.state.settings.pawnio_prompt_dismissed;
+                let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                self.invalidate();
+            }
+            HitId::PawnIoInstall => {
+                self.start_pawnio_install();
+            }
         }
     }
 
@@ -1224,7 +1560,18 @@ impl AppWindow {
             }
             return;
         }
-        if self.state.options_open || self.state.confirm_pending.is_some() {
+        if self.state.active_flyout.is_some() {
+            if self.state.flyout_max_scroll > 0.5 {
+                self.state.flyout_scroll_target = (self.state.flyout_scroll_target + step)
+                    .clamp(0.0, self.state.flyout_max_scroll);
+                self.invalidate();
+            }
+            return;
+        }
+        if self.state.options_open
+            || self.state.confirm_pending.is_some()
+            || self.state.pawnio_modal_open
+        {
             return;
         }
 
@@ -1337,7 +1684,7 @@ pub fn run_app() -> Result<()> {
         left: 0,
         top: 0,
         right: 1060,
-        bottom: 760,
+        bottom: 820,
     };
     unsafe {
         let _ = AdjustWindowRectExForDpi(
@@ -1394,7 +1741,7 @@ pub fn run_app() -> Result<()> {
             left: 0,
             top: 0,
             right: (1060.0 * scale).round() as i32,
-            bottom: (760.0 * scale).round() as i32,
+            bottom: (820.0 * scale).round() as i32,
         };
         unsafe {
             let _ = AdjustWindowRectExForDpi(
@@ -1518,6 +1865,11 @@ unsafe extern "system" fn wnd_proc(
             app.width_px = (rc.right - rc.left).max(1) as u32;
             app.height_px = (rc.bottom - rc.top).max(1) as u32;
             apply_dwm_window_theme(hwnd, &app.state.palette);
+            let pawnio_present = is_pawnio_installed(app.state.dev_sim_no_pawnio);
+            if should_show_pawnio_prompt(pawnio_present, app.state.settings.pawnio_prompt_dismissed)
+            {
+                app.state.pawnio_modal_open = true;
+            }
             app.recompute_layout();
             app.spawn_telemetry_worker();
             app.spawn_hw_probe(HwProbeMode::Boot);
@@ -1631,9 +1983,13 @@ unsafe extern "system" fn wnd_proc(
                         | HitId::OptionsScrim
                         | HitId::ConfirmScrim
                         | HitId::ChangelogScrim
+                        | HitId::ActionFlyoutScrim
+                        | HitId::PawnIoScrim
                         | HitId::OptionsCardBody
                         | HitId::ConfirmCardBody
-                        | HitId::ChangelogCardBody,
+                        | HitId::ChangelogCardBody
+                        | HitId::ActionFlyoutBody
+                        | HitId::PawnIoCardBody,
                     )
                     | None => IDC_ARROW,
                     Some(_) => IDC_HAND,
@@ -1675,6 +2031,10 @@ unsafe extern "system" fn wnd_proc(
                     app.start_scrollbar_drag(ScrollKind::Changelog, dip_y);
                     return LRESULT(0);
                 }
+                Some(HitId::ActionFlyoutScrollThumb) => {
+                    app.start_scrollbar_drag(ScrollKind::Flyout, dip_y);
+                    return LRESULT(0);
+                }
                 Some(HitId::PageScrollTrack) => {
                     app.jump_scrollbar_track(ScrollKind::Page, dip_y);
                     return LRESULT(0);
@@ -1685,6 +2045,10 @@ unsafe extern "system" fn wnd_proc(
                 }
                 Some(HitId::ChangelogScrollTrack) => {
                     app.jump_scrollbar_track(ScrollKind::Changelog, dip_y);
+                    return LRESULT(0);
+                }
+                Some(HitId::ActionFlyoutScrollTrack) => {
+                    app.jump_scrollbar_track(ScrollKind::Flyout, dip_y);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -1747,12 +2111,21 @@ unsafe extern "system" fn wnd_proc(
                     app.state.confirm_pending = None;
                     app.recompute_layout();
                     app.invalidate();
+                } else if app.state.pawnio_modal_open && !app.state.pawnio_install_busy {
+                    app.state.pawnio_modal_open = false;
+                    let _ = save_settings(&app.state.paths.settings_path, &app.state.settings);
+                    app.recompute_layout();
+                    app.invalidate();
                 } else if app.state.changelog_open {
                     app.state.changelog_open = false;
                     app.recompute_layout();
                     app.invalidate();
                 } else if app.state.options_open {
                     app.state.options_open = false;
+                    app.recompute_layout();
+                    app.invalidate();
+                } else if app.state.active_flyout.is_some() {
+                    app.state.active_flyout = None;
                     app.recompute_layout();
                     app.invalidate();
                 } else if app.state.profile_dropdown_open {

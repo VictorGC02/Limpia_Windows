@@ -105,7 +105,9 @@ where
 }
 
 /// Limpieza paralela segura con `rayon::ThreadPool` dedicado, validación estricta de lista blanca,
-/// bloqueo de reparse points (symlinks/junctions), limitación dinámica en segundo plano y cancelación atómica.
+/// bloqueo de reparse points (symlinks/junctions), limitación dinámica en segundo plano,
+/// sub-progreso real opcional y cancelación atómica.
+#[cfg(test)]
 pub fn clean_directories_parallel(
     whitelist: &SafeWhitelist,
     min_age_hours: u64,
@@ -113,6 +115,27 @@ pub fn clean_directories_parallel(
     cpu_load_pct: f32,
     cancel: &AtomicBool,
     background_mode: &AtomicBool,
+) -> CleanStats {
+    clean_directories_parallel_with_progress(
+        whitelist,
+        min_age_hours,
+        simulation_mode,
+        cpu_load_pct,
+        cancel,
+        background_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn clean_directories_parallel_with_progress(
+    whitelist: &SafeWhitelist,
+    min_age_hours: u64,
+    simulation_mode: bool,
+    cpu_load_pct: f32,
+    cancel: &AtomicBool,
+    background_mode: &AtomicBool,
+    progress_cb: Option<&(dyn Fn(f64) + Sync)>,
 ) -> CleanStats {
     let mut stats = CleanStats::default();
     if whitelist.roots().is_empty() {
@@ -185,7 +208,9 @@ pub fn clean_directories_parallel(
     let affected_files = AtomicUsize::new(0);
     let skipped_prot = AtomicUsize::new(skipped_walk);
     let skipped_locked = AtomicUsize::new(0);
+    let processed_files = AtomicUsize::new(0);
     let bytes_total = AtomicU64::new(0);
+    let total_files_count = files.len().max(1);
 
     let bg_now = background_mode.load(Ordering::Relaxed);
     with_dedicated_pool(cpu_load_pct, files.len(), bg_now, || {
@@ -227,6 +252,12 @@ pub fn clean_directories_parallel(
                             skipped_locked.fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                }
+            }
+            let done = processed_files.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+            if let Some(cb) = progress_cb {
+                if total_files_count >= 128 {
+                    cb((done as f64 / total_files_count as f64).clamp(0.05, 0.96));
                 }
             }
             if background_mode.load(Ordering::Relaxed) {
@@ -334,6 +365,7 @@ pub fn scan_personal_files_parallel(
     cpu_load_pct: f32,
     cancel: &AtomicBool,
     background_mode: &AtomicBool,
+    progress_cb: Option<&(dyn Fn(f64) + Sync)>,
 ) -> IntegrityScanSummary {
     let mut candidates = Vec::new();
     for root in dirs {
@@ -381,6 +413,7 @@ pub fn scan_personal_files_parallel(
     }
 
     let total = AtomicUsize::new(0);
+    let cand_total = candidates.len().max(1);
     let bg_now = background_mode.load(Ordering::Relaxed);
     let corrupt: Vec<CorruptFileEntry> =
         with_dedicated_pool(cpu_load_pct, candidates.len(), bg_now, || {
@@ -392,7 +425,12 @@ pub fn scan_personal_files_parallel(
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        total.fetch_add(1, Ordering::Relaxed);
+                        let done = total.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done.is_multiple_of(64) {
+                            if let Some(cb) = progress_cb {
+                                cb((done as f64 / cand_total as f64).clamp(0.05, 0.96));
+                            }
+                        }
                         if let Err(reason) = validate_file_magic(path) {
                             local.push(CorruptFileEntry {
                                 path: path.clone(),

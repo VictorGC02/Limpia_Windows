@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::i18n::Language;
 
-pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.0.1.json");
+pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.1.3.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChangelogEntry {
@@ -107,21 +107,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_embedded_changelog_101_json_in_en_es_and_fallback() {
+    fn parses_embedded_changelog_113_json_in_en_es_and_fallback() {
         let doc_en = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::En)
-            .expect("Changelog-1.0.1.json (en) must parse cleanly");
+            .expect("Changelog-1.1.3.json (en) must parse cleanly");
         let doc_es = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::Es)
-            .expect("Changelog-1.0.1.json (es) must parse cleanly");
+            .expect("Changelog-1.1.3.json (es) must parse cleanly");
         let doc_fb = parse_changelog_json_for_code(LATEST_CHANGELOG_JSON, "fr")
             .expect("Fallback to default locale must succeed");
 
-        assert_eq!(doc_en.version, "1.0.1");
-        assert_eq!(doc_es.version, "1.0.1");
-        assert_eq!(doc_en.date, "2026-11-27");
+        assert_eq!(doc_en.version, "1.1.3");
+        assert_eq!(doc_es.version, "1.1.3");
+        assert_eq!(doc_en.date, "2026-11-28");
         assert_ne!(doc_en.summary, doc_es.summary);
         assert_eq!(doc_fb.summary, doc_en.summary);
         assert_eq!(doc_en.entries.len(), doc_es.entries.len());
         assert!(!doc_en.entries.is_empty());
+
+        for doc in [&doc_en, &doc_es] {
+            for forbidden in ["rust", "direct2d", "directwrite", "win32"] {
+                assert!(
+                    !doc.summary.to_ascii_lowercase().contains(forbidden),
+                    "Changelog summary must not mention {forbidden}"
+                );
+                for entry in &doc.entries {
+                    assert!(
+                        !entry.title.to_ascii_lowercase().contains(forbidden)
+                            && !entry.detail.to_ascii_lowercase().contains(forbidden),
+                        "Changelog entry must not mention {forbidden}"
+                    );
+                }
+            }
+        }
 
         for (idx, entry) in doc_es.entries.iter().enumerate() {
             assert_eq!(entry.priority, (idx + 1) as u32);

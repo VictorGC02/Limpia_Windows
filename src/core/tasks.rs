@@ -24,22 +24,24 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::core::cleaner::{
-    clean_directories_parallel, clean_matching_files_parallel, scan_personal_files_parallel,
+    clean_directories_parallel_with_progress, clean_matching_files_parallel,
+    scan_personal_files_parallel,
 };
 use crate::core::safety::SafeWhitelist;
+use crate::eta::{format_eta_vs_actual_line, MIN_STAGE_SEC};
 use crate::hardware::nvme::{
     scan_all_disks_smart_localized, select_primary_ssd, DiskSmartSummary,
 };
 use crate::hardware::telemetry::{
-    collect_system_specs_localized, count_minidumps, get_fixed_ntfs_drives, is_process_elevated,
-    SystemSpecs,
+    collect_system_specs_localized, get_fixed_ntfs_drives, inspect_minidumps, is_process_elevated,
+    SpecsThermalContext, SystemSpecs,
 };
 use crate::i18n::{
     fmt_timeout_msg, log_level_tag, profile_short, Language, LogMessage, StageId,
 };
 use crate::metrics::{
     current_time_hms, current_timestamp_compact, current_timestamp_display, current_timestamp_iso,
-    AppPaths,
+    AppPaths, OperationalWarnCode, OperationalWarningRecord,
 };
 use crate::APP_VERSION;
 
@@ -162,6 +164,8 @@ pub struct JobConfig {
     pub simulation_mode: bool,
     pub verbose: bool,
     pub cpu_load_pct: f32,
+    pub initial_eta_sec: f64,
+    pub thermal_ctx: SpecsThermalContext,
     pub lang: Language,
     pub paths: AppPaths,
 }
@@ -170,9 +174,13 @@ pub struct JobConfig {
 pub struct RunMetricsUpdate {
     pub timestamp: String,
     pub mode: String,
+    pub profile_label: String,
+    pub initial_eta_sec: f64,
+    pub actual_sec: f64,
     pub errors: i32,
-    pub warnings: i32,
-    pub minidump_count: i32,
+    pub operational_warnings: Vec<OperationalWarningRecord>,
+    pub dirty_ntfs_volumes: Vec<String>,
+    pub firewall_service_ok: Option<bool>,
     pub corrupt_files_count: i32,
 }
 
@@ -182,7 +190,7 @@ pub enum RunOutcome {
         had_errors: bool,
         elapsed_label: String,
         report_path: Option<PathBuf>,
-        metrics_update: RunMetricsUpdate,
+        metrics_update: Box<RunMetricsUpdate>,
         primary_ssd: Box<Option<DiskSmartSummary>>,
         specs: Box<SystemSpecs>,
     },
@@ -276,7 +284,9 @@ struct RunContext<'a> {
     journal: Vec<JournalEntry>,
     task_durations: HashMap<String, f64>,
     error_count: i32,
-    warn_count: i32,
+    operational_warnings: Vec<OperationalWarningRecord>,
+    dirty_ntfs_volumes: Vec<String>,
+    firewall_service_ok: Option<bool>,
     profile_name: String,
 }
 
@@ -295,12 +305,31 @@ impl<'a> RunContext<'a> {
         if level == LogLevel::Error {
             self.error_count += 1;
             let _ = self.tx.send(WorkerEvent::HasError);
-        } else if level == LogLevel::Warn {
-            self.warn_count += 1;
         }
         let text = message.render(self.cfg.lang);
         self.timeline.push(format!("[{ts}] [{tag}] {text}"));
         let _ = self.tx.send(WorkerEvent::Log { ts, level, message });
+    }
+
+    fn push_operational_warning(
+        &mut self,
+        code: OperationalWarnCode,
+        stage: &str,
+        detail: impl Into<String>,
+    ) {
+        self.operational_warnings.push(OperationalWarningRecord {
+            code,
+            stage: stage.to_string(),
+            detail: detail.into(),
+        });
+    }
+
+    fn emit_sub_progress(&self, tool: &str, fraction_01: f64, display: String) {
+        let _ = self.tx.send(WorkerEvent::StageSubProgress {
+            tool: tool.to_string(),
+            fraction_01: fraction_01.clamp(0.0, 0.99),
+            display,
+        });
     }
 
     fn log_verbose(&mut self, message: LogMessage) {
@@ -338,7 +367,7 @@ impl<'a> RunContext<'a> {
     }
 
     fn complete_stage(&mut self, stage: StageId, stage_start: Instant) {
-        let sec = stage_start.elapsed().as_secs_f64().max(0.1);
+        let sec = stage_start.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
         let key = stage.key().to_string();
         self.task_durations.insert(key.clone(), sec);
         let _ = self.tx.send(WorkerEvent::StageComplete {
@@ -625,7 +654,9 @@ pub fn execute_job(
         journal: Vec::new(),
         task_durations: HashMap::new(),
         error_count: 0,
-        warn_count: 0,
+        operational_warnings: Vec::new(),
+        dirty_ntfs_volumes: Vec::new(),
+        firewall_service_ok: None,
         profile_name,
     };
 
@@ -696,13 +727,22 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         ctx.log_verbose(LogMessage::T01VerboseRoots {
             count: wl.roots().len(),
         });
-        let stats = clean_directories_parallel(
+        let tx_prog = ctx.tx.clone();
+        let cb = move |f: f64| {
+            let _ = tx_prog.send(WorkerEvent::StageSubProgress {
+                tool: String::new(),
+                fraction_01: f,
+                display: String::new(),
+            });
+        };
+        let stats = clean_directories_parallel_with_progress(
             &wl,
             12,
             ctx.cfg.simulation_mode,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(&cb),
         );
         if stats.cancelled {
             return cancelled_outcome(ctx);
@@ -797,13 +837,22 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             .cloned()
             .collect();
         let dir_wl = SafeWhitelist::from_roots(&dir_roots);
-        let s_dirs = clean_directories_parallel(
+        let tx_prog = ctx.tx.clone();
+        let cb = move |f: f64| {
+            let _ = tx_prog.send(WorkerEvent::StageSubProgress {
+                tool: String::new(),
+                fraction_01: f,
+                display: String::new(),
+            });
+        };
+        let s_dirs = clean_directories_parallel_with_progress(
             &dir_wl,
             24,
             ctx.cfg.simulation_mode,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(&cb),
         );
         if s_dirs.cancelled {
             return cancelled_outcome(ctx);
@@ -869,25 +918,43 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             },
         );
         let sys_temp_wl = SafeWhitelist::system_temp_whitelist();
-        let s1 = clean_directories_parallel(
+        let tx_p1 = ctx.tx.clone();
+        let cb1 = move |f: f64| {
+            let _ = tx_p1.send(WorkerEvent::StageSubProgress {
+                tool: String::new(),
+                fraction_01: f * 0.5,
+                display: String::new(),
+            });
+        };
+        let s1 = clean_directories_parallel_with_progress(
             &sys_temp_wl,
             12,
             ctx.cfg.simulation_mode,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(&cb1),
         );
         if s1.cancelled {
             return cancelled_outcome(ctx);
         }
         let sys_cache_wl = SafeWhitelist::system_safe_cache_whitelist();
-        let s2 = clean_directories_parallel(
+        let tx_p2 = ctx.tx.clone();
+        let cb2 = move |f: f64| {
+            let _ = tx_p2.send(WorkerEvent::StageSubProgress {
+                tool: String::new(),
+                fraction_01: 0.5 + f * 0.5,
+                display: String::new(),
+            });
+        };
+        let s2 = clean_directories_parallel_with_progress(
             &sys_cache_wl,
             24,
             ctx.cfg.simulation_mode,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(&cb2),
         );
         if s2.cancelled {
             return cancelled_outcome(ctx);
@@ -964,7 +1031,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 return cancelled_outcome(ctx);
             }
             let ipcfg = sys_tool("ipconfig.exe");
-            if let ChildOutcome::Cancelled = run_child_tool(
+            let dns_warn = match run_child_tool(
                 &ipcfg,
                 &["/flushdns"],
                 25,
@@ -974,12 +1041,32 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ctx.background_mode,
                 ctx.cfg.lang,
             ) {
-                return cancelled_outcome(ctx);
+                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
+                ChildOutcome::Exited { code: 0, .. } => None,
+                ChildOutcome::Exited { code, .. } => Some(format!("ipconfig /flushdns code={code}")),
+                ChildOutcome::Failed(e) => Some(e),
+            };
+            if let Some(ref derr) = dns_warn {
+                ctx.log(LogLevel::Warn, LogMessage::T04DnsWarn { err: derr.clone() });
+                ctx.push_operational_warning(
+                    OperationalWarnCode::T04DnsFlushWarn,
+                    "T04",
+                    derr.clone(),
+                );
             }
             match bin_err {
                 Some(err) => {
                     ctx.log(LogLevel::Warn, LogMessage::T04BinWarn { err: err.clone() });
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T04RecycleBinWarn,
+                        "T04",
+                        err.clone(),
+                    );
                     ctx.add_result("04_RecycleBin_DNS", "WARN", &err, "No");
+                }
+                None if dns_warn.is_some() => {
+                    let derr = dns_warn.unwrap_or_default();
+                    ctx.add_result("04_RecycleBin_DNS", "WARN", &derr, "No");
                 }
                 None if bin_items == 0 && bin_bytes == 0 => {
                     ctx.log(LogLevel::Ok, LogMessage::T04BinEmptyDnsOk);
@@ -1071,6 +1158,15 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 );
             } else {
                 ctx.log(LogLevel::Warn, LogMessage::T05Locked);
+                ctx.push_operational_warning(
+                    OperationalWarnCode::T05SoftwareDistributionLocked,
+                    "T05",
+                    if en {
+                        "SoftwareDistribution in use"
+                    } else {
+                        "SoftwareDistribution en uso"
+                    },
+                );
                 ctx.add_result(
                     "05_WindowsUpdate_Cache",
                     "WARN",
@@ -1080,6 +1176,11 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             }
         } else {
             ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
+            ctx.push_operational_warning(
+                OperationalWarnCode::AdminRequiredSkipped,
+                "T05",
+                no_admin_txt,
+            );
             ctx.add_result("05_WindowsUpdate_Cache", status_skip, no_admin_txt, "N/A");
         }
         ctx.complete_stage(StageId::T05, st);
@@ -1116,11 +1217,17 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
 
         let defrag = sys_tool("defrag.exe");
         let drives = get_fixed_ntfs_drives();
+        let total_drives = drives.len().max(1);
         let mut trim_notes = Vec::new();
-        for (letter, _, _, _) in drives {
+        for (idx, (letter, _, _, _)) in drives.into_iter().enumerate() {
             if ctx.is_cancelled() {
                 return cancelled_outcome(ctx);
             }
+            ctx.emit_sub_progress(
+                "TRIM",
+                ((idx as f64) + 0.15) / (total_drives as f64),
+                format!("{letter}: {}/{}", idx + 1, total_drives),
+            );
             if ctx.cfg.simulation_mode {
                 ctx.log(LogLevel::Info, LogMessage::T06TrimSim { letter });
                 trim_notes.push(format!("{letter}:{status_sim}"));
@@ -1146,10 +1253,26 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                         trim_notes.push(format!("{letter}:{status_skip}"));
                     }
                     ChildOutcome::Failed(e) => {
-                        ctx.log(LogLevel::Warn, LogMessage::T06TrimWarn { letter, err: e });
+                        ctx.log(
+                            LogLevel::Warn,
+                            LogMessage::T06TrimWarn {
+                                letter,
+                                err: e.clone(),
+                            },
+                        );
+                        ctx.push_operational_warning(
+                            OperationalWarnCode::T06TrimWarn,
+                            "T06",
+                            format!("{letter}: {e}"),
+                        );
                     }
                 }
             }
+            ctx.emit_sub_progress(
+                "TRIM",
+                ((idx + 1) as f64 / total_drives as f64).min(0.98),
+                format!("{letter}: {}/{}", idx + 1, total_drives),
+            );
         }
         ctx.add_result(
             "06_SSD_TRIM_SMART",
@@ -1214,6 +1337,11 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 }
                 ChildOutcome::Exited { code, .. } => {
                     ctx.log(LogLevel::Warn, LogMessage::T07WarnCode { code });
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T07RegBackupWarn,
+                        "T07",
+                        format!("reg.exe code={code}"),
+                    );
                     ctx.add_result(
                         "07_Registry_Backup",
                         "WARN",
@@ -1223,11 +1351,21 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 }
                 ChildOutcome::Failed(e) => {
                     ctx.log(LogLevel::Warn, LogMessage::T07WarnErr { err: e.clone() });
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T07RegBackupWarn,
+                        "T07",
+                        e.clone(),
+                    );
                     ctx.add_result("07_Registry_Backup", "WARN", &e, ".reg");
                 }
             }
         } else {
             ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
+            ctx.push_operational_warning(
+                OperationalWarnCode::AdminRequiredSkipped,
+                "T07",
+                no_admin_txt,
+            );
             ctx.add_result("07_Registry_Backup", status_skip, no_admin_txt, "N/A");
         }
         ctx.complete_stage(StageId::T07, st);
@@ -1284,6 +1422,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                         && (lower.contains("desfasado")
                             || lower.contains("is dirty")
                             || lower.contains("contiene errores"));
+                    if is_dirty {
+                        ctx.dirty_ntfs_volumes.push(format!("{letter}:"));
+                    }
                     ctx.log(
                         if is_dirty { LogLevel::Warn } else { LogLevel::Ok },
                         LogMessage::T08DriveResult {
@@ -1297,21 +1438,42 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     ));
                 }
                 ChildOutcome::Failed(e) => {
-                    ctx.log(LogLevel::Warn, LogMessage::T08DriveErr { letter, err: e });
+                    ctx.log(
+                        LogLevel::Warn,
+                        LogMessage::T08DriveErr {
+                            letter,
+                            err: e.clone(),
+                        },
+                    );
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T08DriveQueryWarn,
+                        "T08",
+                        format!("{letter}: {e}"),
+                    );
                 }
             }
         }
 
-        let dumps = count_minidumps();
+        let dumps = inspect_minidumps();
+        let dump_level = if dumps.recent_7d > 0 {
+            LogLevel::Warn
+        } else if dumps.total > 0 {
+            LogLevel::Info
+        } else {
+            LogLevel::Ok
+        };
         ctx.log(
-            if dumps > 0 { LogLevel::Warn } else { LogLevel::Ok },
-            LogMessage::T08Minidumps { count: dumps },
+            dump_level,
+            LogMessage::T08Minidumps {
+                total: dumps.total,
+                recent_7d: dumps.recent_7d,
+            },
         );
         if ctx.cfg.simulation_mode {
             ctx.log(LogLevel::Info, LogMessage::T08FirewallSim);
         } else if ctx.is_admin {
             let sc = sys_tool("sc.exe");
-            let _ = run_child_tool(
+            match run_child_tool(
                 &sc,
                 &["query", "mpssvc"],
                 15,
@@ -1320,13 +1482,33 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ctx.cancel,
                 ctx.background_mode,
                 ctx.cfg.lang,
-            );
-            ctx.log(LogLevel::Ok, LogMessage::T08FirewallOk);
+            ) {
+                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
+                ChildOutcome::Exited { code: 0, output } => {
+                    let up = output.to_ascii_uppercase();
+                    let running = up.contains("RUNNING") || up.contains("4  ");
+                    ctx.firewall_service_ok = Some(running);
+                    if running {
+                        ctx.log(LogLevel::Ok, LogMessage::T08FirewallOk);
+                    } else {
+                        ctx.log(LogLevel::Warn, LogMessage::T08FirewallWarn);
+                    }
+                }
+                ChildOutcome::Exited { .. } | ChildOutcome::Failed(_) => {
+                    ctx.firewall_service_ok = Some(false);
+                    ctx.log(LogLevel::Warn, LogMessage::T08FirewallWarn);
+                }
+            }
         }
         ctx.add_result(
             "08_NTFS_Dumps_Firewall",
             if ctx.cfg.simulation_mode { status_sim } else { "OK" },
-            &format!("{} | Minidumps={dumps}", summary.join(", ")),
+            &format!(
+                "{} | Minidumps={}/{} (7d)",
+                summary.join(", "),
+                dumps.recent_7d,
+                dumps.total
+            ),
             if en { "Read-only" } else { "Solo lectura" },
         );
         ctx.complete_stage(StageId::T08, st);
@@ -1500,6 +1682,11 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ChildOutcome::Exited { code, .. } => {
                     sfc_status = "WARN";
                     ctx.log(LogLevel::Warn, LogMessage::T11SfcWarnCode { code });
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T11SfcWarn,
+                        "T11",
+                        format!("sfc.exe code={code}"),
+                    );
                 }
                 ChildOutcome::Failed(e) => {
                     sfc_status = "ERROR";
@@ -1559,7 +1746,12 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     ctx.log(LogLevel::Ok, LogMessage::T11WmiCountersOk);
                 }
                 ChildOutcome::Failed(e) => {
-                    ctx.log(LogLevel::Warn, LogMessage::T11WmiWarnErr { err: e });
+                    ctx.log(LogLevel::Warn, LogMessage::T11WmiWarnErr { err: e.clone() });
+                    ctx.push_operational_warning(
+                        OperationalWarnCode::T11WmiWarn,
+                        "T11",
+                        e,
+                    );
                 }
             }
             if ctx.is_cancelled() {
@@ -1616,11 +1808,20 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 }
             }
         }
+        let tx_scan = ctx.tx.clone();
+        let cb_scan = move |f: f64| {
+            let _ = tx_scan.send(WorkerEvent::StageSubProgress {
+                tool: String::new(),
+                fraction_01: f,
+                display: String::new(),
+            });
+        };
         let summary = scan_personal_files_parallel(
             &user_dirs,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(&cb_scan),
         );
         if summary.cancelled {
             return cancelled_outcome(ctx);
@@ -1671,9 +1872,13 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
     }
     let specs = collect_system_specs_localized(
         primary_ssd.as_ref().map(|d| d.summary_line.as_str()),
+        &ctx.cfg.thermal_ctx,
         ctx.cfg.lang,
     );
+    let actual_sec = ctx.started_at.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
     let elapsed_label = format_duration_short(ctx.started_at.elapsed());
+    let eta_vs_actual =
+        format_eta_vs_actual_line(ctx.cfg.lang, ctx.cfg.initial_eta_sec, actual_sec);
 
     let report_path = ctx
         .cfg
@@ -1695,11 +1900,11 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
     );
     if en {
         report.push_str(&format!(
-            " LIMPIA WINDOWS {APP_VERSION} (Native Rust) · MAINTENANCE REPORT{sim_suffix}\r\n"
+            " LIMPIA WINDOWS {APP_VERSION} · MAINTENANCE REPORT{sim_suffix}\r\n"
         ));
     } else {
         report.push_str(&format!(
-            " LIMPIA WINDOWS {APP_VERSION} (Rust Nativo) · INFORME DE MANTENIMIENTO{sim_suffix}\r\n"
+            " LIMPIA WINDOWS {APP_VERSION} · INFORME DE MANTENIMIENTO{sim_suffix}\r\n"
         ));
     }
     report.push_str(
@@ -1713,6 +1918,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         if en { "Profile" } else { "Perfil" },
         profile_short(ctx.cfg.lang, profile)
     ));
+    report.push_str(&format!("{eta_vs_actual}\r\n"));
     report.push_str(&format!("{}: {}\r\n", if en { "OS" } else { "SO" }, specs.os_line));
     report.push_str(&format!("CPU: {}\r\n", specs.cpu_line));
     report.push_str(&format!("GPU: {}\r\n", specs.gpu_line));
@@ -1787,18 +1993,22 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         had_errors,
         elapsed_label,
         report_path: saved_report,
-        metrics_update: RunMetricsUpdate {
+        metrics_update: Box::new(RunMetricsUpdate {
             timestamp: current_timestamp_iso(),
             mode: if ctx.cfg.simulation_mode {
                 if en { "Simulated" } else { "Simulado" }.to_string()
             } else {
                 if en { "Standard" } else { "Estándar" }.to_string()
             },
+            profile_label: profile_short(ctx.cfg.lang, profile).to_string(),
+            initial_eta_sec: ctx.cfg.initial_eta_sec,
+            actual_sec,
             errors: ctx.error_count,
-            warnings: ctx.warn_count,
-            minidump_count: specs.minidump_count,
+            operational_warnings: ctx.operational_warnings.clone(),
+            dirty_ntfs_volumes: ctx.dirty_ntfs_volumes.clone(),
+            firewall_service_ok: ctx.firewall_service_ok,
             corrupt_files_count: corrupt_count,
-        },
+        }),
         primary_ssd: Box::new(primary_ssd),
         specs: Box::new(specs),
     }
@@ -1885,13 +2095,22 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
         .cloned()
         .collect();
     let gen_wl = SafeWhitelist::from_roots(&gen_roots);
-    let g_stats = clean_directories_parallel(
+    let tx_opt2 = ctx.tx.clone();
+    let cb_opt2 = move |f: f64| {
+        let _ = tx_opt2.send(WorkerEvent::StageSubProgress {
+            tool: String::new(),
+            fraction_01: f,
+            display: String::new(),
+        });
+    };
+    let g_stats = clean_directories_parallel_with_progress(
         &gen_wl,
         24,
         ctx.cfg.simulation_mode,
         ctx.cfg.cpu_load_pct,
         ctx.cancel,
         ctx.background_mode,
+        Some(&cb_opt2),
     );
     if g_stats.cancelled {
         return cancelled_outcome(ctx);
@@ -2032,9 +2251,13 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
     let primary_ssd = select_primary_ssd(&disks);
     let specs = collect_system_specs_localized(
         primary_ssd.as_ref().map(|d| d.summary_line.as_str()),
+        &ctx.cfg.thermal_ctx,
         ctx.cfg.lang,
     );
+    let actual_sec = ctx.started_at.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
     let elapsed_label = format_duration_short(ctx.started_at.elapsed());
+    let eta_vs_actual =
+        format_eta_vs_actual_line(ctx.cfg.lang, ctx.cfg.initial_eta_sec, actual_sec);
 
     let report_path = ctx.cfg.paths.logs_dir.join(format!(
         "Informe_Optimizacion_{}.log",
@@ -2066,10 +2289,18 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
         "================================================================================\r\n",
     );
     report.push_str(&format!(
-        "{}: {} | {}: {elapsed_label}{sim_suffix}\r\n\r\n",
+        "{}: {} | {}: {elapsed_label}{sim_suffix}\r\n",
         if en { "Date" } else { "Fecha" },
         current_timestamp_display(),
         if en { "Duration" } else { "Duración" },
+    ));
+    report.push_str(&format!("{eta_vs_actual}\r\n"));
+    report.push_str(&format!("CPU: {}\r\n", specs.cpu_line));
+    report.push_str(&format!("GPU: {}\r\n", specs.gpu_line));
+    report.push_str(&format!(
+        "{}: {}\r\n\r\n",
+        if en { "RAM/Board" } else { "RAM/Placa" },
+        specs.ram_mobo_line
     ));
     for line in &ctx.task_results {
         report.push_str(line);
@@ -2100,18 +2331,22 @@ fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
         had_errors,
         elapsed_label,
         report_path: saved_report,
-        metrics_update: RunMetricsUpdate {
+        metrics_update: Box::new(RunMetricsUpdate {
             timestamp: current_timestamp_iso(),
             mode: if ctx.cfg.simulation_mode {
                 if en { "Simulated" } else { "Simulado" }.to_string()
             } else {
                 if en { "Standard" } else { "Estándar" }.to_string()
             },
+            profile_label: ctx.profile_name.clone(),
+            initial_eta_sec: ctx.cfg.initial_eta_sec,
+            actual_sec,
             errors: ctx.error_count,
-            warnings: ctx.warn_count,
-            minidump_count: specs.minidump_count,
+            operational_warnings: ctx.operational_warnings.clone(),
+            dirty_ntfs_volumes: Vec::new(),
+            firewall_service_ok: None,
             corrupt_files_count: -1,
-        },
+        }),
         primary_ssd: Box::new(primary_ssd),
         specs: Box::new(specs),
     }

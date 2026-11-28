@@ -59,6 +59,7 @@ pub struct DiskSmartSummary {
     pub power_on_hours: Option<u64>,
     pub media_errors: u64,
     pub bytes_written: Option<f64>,
+    pub source_method: Option<String>,
     pub tbw_ref: TbwReference,
     pub summary_line: String,
 }
@@ -425,6 +426,7 @@ pub fn build_summary_from_nvme(
             power_on_hours: Some(n.power_on_hours),
             media_errors: n.media_errors,
             bytes_written: Some(n.bytes_written),
+            source_method: Some(n.source_method),
             tbw_ref,
             summary_line,
         }
@@ -449,6 +451,7 @@ pub fn build_summary_from_nvme(
             power_on_hours: None,
             media_errors: 0,
             bytes_written: None,
+            source_method: None,
             tbw_ref,
             summary_line,
         }

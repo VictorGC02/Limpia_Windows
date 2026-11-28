@@ -1,0 +1,55 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+Limpia Windows v1.1.0 incorporates or interfaces with the following third-party
+components. All trademarks and copyrights belong to their respective owners.
+
+-------------------------------------------------------------------------------
+1. PawnIO.Modules (v0.2.12)
+-------------------------------------------------------------------------------
+Files distributed in `modules\`:
+  - IntelMSR.bin
+  - AMDFamily17.bin
+  - SmbusI801.bin
+  - SmbusPIIX4.bin
+
+Copyright (C) 2025 namazso <admin@namazso.eu> and contributors (including Steve-Tech)
+Source repository: https://github.com/namazso/PawnIO.Modules
+Release tag:       https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12
+License:           GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+
+These compiled PawnIO bytecode modules are distributed as separate, standalone
+files in the `modules\` directory alongside `LimpiaWindows.exe` in compliance
+with LGPL-2.1 Section 6. Users may inspect their source code at the repository
+above and replace or update any `.bin` file inside `modules\` without modifying
+or relinking `LimpiaWindows.exe`.
+
+This library is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 2.1 of the License, or (at your option) any
+later version.
+
+This library is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Lesser General Public License for more details:
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+-------------------------------------------------------------------------------
+2. PawnIO Kernel Driver (Optional External Runtime)
+-------------------------------------------------------------------------------
+Website:           https://pawnio.eu/
+Official Releases: https://github.com/namazso/PawnIO.Setup/releases
+Winget ID:         namazso.PawnIO
+Copyright (C) 2025 namazso <admin@namazso.eu>
+
+PawnIO is NOT bundled inside Limpia Windows. If installed on the user's system
+(either previously or via explicit user confirmation in the optional in-app
+dialog), `LimpiaWindows.exe` loads `PawnIOLib.dll` dynamically at runtime solely
+for read-only hardware thermal telemetry (CPU MSR/SMN and RAM SMBus sensors).
+
+-------------------------------------------------------------------------------
+3. Rust Crate Dependencies (statically linked into LimpiaWindows.exe)
+-------------------------------------------------------------------------------
+  - windows (MIT / Apache-2.0)         — https://github.com/microsoft/windows-rs
+  - rayon (MIT / Apache-2.0)           — https://github.com/rayon-rs/rayon
+  - serde / serde_json (MIT/Apache-2.0)— https://github.com/serde-rs/serde
+  - winresource (MIT, build-time only) — https://github.com/mxre/winres

@@ -1,14 +1,24 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use windows::core::PCWSTR;
+use std::time::{Duration, SystemTime};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::EventLog::{
+    EvtClose, EvtCreateRenderContext, EvtNext, EvtQuery, EvtQueryChannelPath,
+    EvtQueryReverseDirection, EvtRender, EvtRenderContextSystem, EvtRenderEventValues,
+    EvtSystemEventID, EvtSystemProviderName, EvtSystemTimeCreated, EvtVarTypeFileTime,
+    EvtVarTypeString, EvtVarTypeUInt16, EVT_HANDLE, EVT_VARIANT, EVT_VARIANT_TYPE_MASK,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Performance::{
@@ -20,41 +30,117 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetSystemTimes, OpenProcessToken};
 
+use crate::hardware::gpu_temp::GpuThermalReader;
+use crate::hardware::pawnio::PawnIoThermalProvider;
 use crate::i18n::{
     fmt_spec_cpu, fmt_spec_firmware_reboot, fmt_spec_gpu, fmt_spec_os, fmt_spec_ram_mobo,
     fmt_spec_storage_entry, pending_reboot_reason_label, tr, Language,
 };
 
 const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 const DRIVE_FIXED: u32 = 3;
+const MINIDUMP_RECENT_48H_DAYS: f64 = 2.0;
+const MINIDUMP_RECENT_DAYS: f64 = 7.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Motivos reales de reinicio pendiente del sistema operativo (cero falsos positivos).
+/// `PendingFileRenameOperations` genérico NO pertenece a este enum; se contabiliza aparte como
+/// diagnóstico meramente informativo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PendingRebootReason {
     Cbs,
     WindowsUpdate,
-    PendingFileRenames,
+    UpdateExeVolatile,
+    ComputerRename,
+}
+
+impl PendingRebootReason {
+    pub fn canonical_key(self) -> &'static str {
+        match self {
+            PendingRebootReason::Cbs => "CBS\\RebootPending",
+            PendingRebootReason::WindowsUpdate => "WindowsUpdate\\RebootRequired",
+            PendingRebootReason::UpdateExeVolatile => "Updates\\UpdateExeVolatile",
+            PendingRebootReason::ComputerRename => "ComputerName!=ActiveComputerName",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RebootProbeResult {
+    pub real_reasons: Vec<PendingRebootReason>,
+    pub informational_pending_file_renames_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MinidumpProbeResult {
+    pub total: i32,
+    pub recent_48h: i32,
+    pub recent_7d: i32,
+    pub latest_age_days: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EventLog7dSummary {
+    pub critical_system_48h: Option<i32>,
+    pub critical_system_7d: Option<i32>,
+    pub top_critical_source: Option<String>,
+    pub app_crashes_7d: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VolumeSpaceInfo {
+    pub letter: String,
+    pub file_system: String,
+    pub free_gb: f64,
+    pub total_gb: f64,
+    pub free_pct: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpecsThermalContext {
+    pub cpu_temp_c: Option<i32>,
+    pub cpu_temp_source: Option<String>,
+    pub ram_temp_avg_c: Option<i32>,
+    pub ram_dimms_temp_c: Vec<i32>,
+    pub ram_temp_source: Option<String>,
+    pub gpu_temp_c: Option<i32>,
+    pub gpu_temp_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveTelemetry {
-    pub cpu_pct: f32,
+    pub cpu_pct: Option<f32>,
     pub cpu_sustained_pct: f32,
     pub cpu_model: String,
+    pub cpu_temp_c: Option<i32>,
+    pub cpu_temp_source: Option<&'static str>,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
-    pub ram_pct: f32,
+    pub ram_pct: Option<f32>,
+    pub ram_temp_avg_c: Option<i32>,
+    pub ram_dimms_temp_c: Vec<i32>,
+    pub ram_temp_source: Option<&'static str>,
     pub disk_active_pct: Option<f32>,
     pub disk_model_label: String,
-    pub gpu_usage_pct: f32,
+    pub gpu_usage_pct: Option<f32>,
     pub gpu_vram_gb: f64,
     pub gpu_short_name: String,
+    pub gpu_temp_c: Option<i32>,
+    pub gpu_temp_source: Option<&'static str>,
     pub ssd_health_pct: Option<u8>,
     pub ssd_temp_c: Option<i32>,
+    pub ssd_temp_source: Option<String>,
+    pub pawnio_available: bool,
 }
 
 /// Limpia el nombre de CPU leído de `ProcessorNameString` eliminando `(R)`, `(TM)`, `(C)`,
@@ -91,8 +177,13 @@ pub struct SystemSpecs {
     pub storage_line: String,
     pub firmware_reboot_line: String,
     pub smart_line: String,
+    pub real_pending_reboot_enums: Vec<PendingRebootReason>,
     pub pending_reboot_reasons: Vec<String>,
-    pub minidump_count: i32,
+    pub informational_pending_file_renames_count: usize,
+    pub minidumps: MinidumpProbeResult,
+    pub event_log_7d: EventLog7dSummary,
+    pub firewall_service_ok: Option<bool>,
+    pub volumes: Vec<VolumeSpaceInfo>,
     pub system_drive_free_pct: i32,
 }
 
@@ -107,21 +198,89 @@ impl SystemSpecs {
             storage_line: s.spec_loading_storage.to_string(),
             firmware_reboot_line: s.spec_loading_reboot.to_string(),
             smart_line: s.spec_loading_smart.to_string(),
+            real_pending_reboot_enums: Vec::new(),
             pending_reboot_reasons: Vec::new(),
-            minidump_count: 0,
+            informational_pending_file_renames_count: 0,
+            minidumps: MinidumpProbeResult::default(),
+            event_log_7d: EventLog7dSummary::default(),
+            firewall_service_ok: None,
+            volumes: Vec::new(),
             system_drive_free_pct: -1,
         }
     }
 }
 
-/// Wrapper RAII para el handle persistente de `\\.\PhysicalDrive0` usado en `IOCTL_DISK_PERFORMANCE`.
-/// Evita abrir y cerrar el dispositivo en cada muestra a 4 Hz, reduciendo sobrecarga de kernel.
+/// Resuelve dinámicamente el número de disco físico de `%SystemDrive%` mediante
+/// `IOCTL_STORAGE_GET_DEVICE_NUMBER` (`0x002D_1080`), con *fallback* seguro a `0`.
+fn resolve_system_physical_drive_number() -> u32 {
+    let sys_letter = std::env::var("SystemDrive")
+        .ok()
+        .and_then(|v| v.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    let vol_path: Vec<u16> = format!("\\\\.\\{sys_letter}:\0").encode_utf16().collect();
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(vol_path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    } {
+        Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE && !h.0.is_null() => h,
+        _ => return 0,
+    };
+
+    let mut buf = [0u8; 12];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok.is_ok() && returned >= 8 {
+        u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])
+    } else {
+        0
+    }
+}
+
+/// Wrapper RAII para el handle persistente del disco físico del sistema (`IOCTL_DISK_PERFORMANCE`).
 #[derive(Debug)]
-struct DiskPerfHandle(HANDLE);
+struct DiskPerfHandle {
+    handle: HANDLE,
+    drive_num: u32,
+}
 
 impl DiskPerfHandle {
     fn open() -> Option<Self> {
-        let wide: Vec<u16> = "\\\\.\\PhysicalDrive0\0".encode_utf16().collect();
+        let drive_num = resolve_system_physical_drive_number();
+        Self::open_drive(drive_num).or_else(|| {
+            if drive_num != 0 {
+                Self::open_drive(0)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn open_drive(drive_num: u32) -> Option<Self> {
+        let wide: Vec<u16> = format!("\\\\.\\PhysicalDrive{drive_num}\0")
+            .encode_utf16()
+            .collect();
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
@@ -137,7 +296,7 @@ impl DiskPerfHandle {
         if handle == INVALID_HANDLE_VALUE || handle.0.is_null() {
             return None;
         }
-        Some(Self(handle))
+        Some(Self { handle, drive_num })
     }
 
     fn query_times(&self) -> Option<(i64, i64)> {
@@ -145,7 +304,7 @@ impl DiskPerfHandle {
         let mut returned = 0u32;
         let ok = unsafe {
             DeviceIoControl(
-                self.0,
+                self.handle,
                 IOCTL_DISK_PERFORMANCE,
                 None,
                 0,
@@ -167,16 +326,15 @@ impl DiskPerfHandle {
 
 impl Drop for DiskPerfHandle {
     fn drop(&mut self) {
-        if !self.0 .0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+        if !self.handle.0.is_null() && self.handle != INVALID_HANDLE_VALUE {
             unsafe {
-                let _ = CloseHandle(self.0);
+                let _ = CloseHandle(self.handle);
             }
         }
     }
 }
 
 /// Monitor nativo RAII de uso de GPU mediante PDH (`PdhAddEnglishCounterW`), independiente del idioma de Windows.
-/// Reutiliza búferes internos y mapas de agregación para operar a 4 Hz con asignaciones mínimas.
 #[derive(Debug)]
 struct GpuPdhMonitor {
     query: isize,
@@ -221,17 +379,17 @@ impl GpuPdhMonitor {
         })
     }
 
-    fn sample_pct(&mut self) -> f32 {
+    fn sample_pct(&mut self) -> Option<f32> {
         if self.query == 0 || self.counter == 0 {
-            return 0.0;
+            return None;
         }
         let col = unsafe { PdhCollectQueryData(self.query) };
         if col != 0 {
-            return 0.0;
+            return None;
         }
         if !self.primed {
             self.primed = true;
-            return 0.0;
+            return Some(0.0);
         }
 
         let mut buf_bytes: u32 = 0;
@@ -246,7 +404,7 @@ impl GpuPdhMonitor {
             )
         };
         if probe != PDH_MORE_DATA || buf_bytes == 0 || item_count == 0 {
-            return 0.0;
+            return Some(0.0);
         }
 
         let words_needed = (buf_bytes as usize).div_ceil(std::mem::size_of::<u64>());
@@ -265,14 +423,14 @@ impl GpuPdhMonitor {
             )
         };
         if res != 0 || actual_count == 0 {
-            return 0.0;
+            return Some(0.0);
         }
 
         let count_usize = actual_count as usize;
         let required_bytes =
             count_usize.saturating_mul(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
         if required_bytes > self.raw_buf.len() * std::mem::size_of::<u64>() {
-            return 0.0;
+            return Some(0.0);
         }
 
         let items = unsafe {
@@ -337,7 +495,7 @@ impl GpuPdhMonitor {
             .copied()
             .fold(0.0_f64, |acc, v| acc.max(v.clamp(0.0, 100.0)));
         let pct = max_engine.clamp(0.0, 100.0) as f32;
-        if pct < 0.5 { 0.0 } else { pct }
+        Some(if pct < 0.5 { 0.0 } else { pct })
     }
 }
 
@@ -352,11 +510,6 @@ impl Drop for GpuPdhMonitor {
     }
 }
 
-/// Agrega muestras de instancias PDH `\GPU Engine(*)\Utilization Percentage` siguiendo el modelo del
-/// Administrador de tareas de Windows 11:
-/// - Suma la utilización de todos los procesos que comparten el mismo motor (`luid + phys + eng + engtype`).
-/// - Prioriza las instancias del `AdapterLuid` de la GPU principal (con *fallback* automático si ninguna coincide).
-/// - Toma el máximo motor activo y acota estrictamente el resultado al rango `0.0..=100.0` (`< 0.5 %` -> `0.0`).
 #[allow(dead_code)]
 pub fn aggregate_gpu_engine_utilization(
     samples: &[(&str, f64)],
@@ -406,7 +559,11 @@ pub fn aggregate_gpu_engine_utilization(
         .copied()
         .fold(0.0_f64, |acc, v| acc.max(v.clamp(0.0, 100.0)));
     let pct = max_engine.clamp(0.0, 100.0) as f32;
-    if pct < 0.5 { 0.0 } else { pct }
+    if pct < 0.5 {
+        0.0
+    } else {
+        pct
+    }
 }
 
 #[derive(Debug)]
@@ -424,16 +581,12 @@ pub struct TelemetrySampler {
     gpu_pdh: Option<GpuPdhMonitor>,
     gpu_vram_gb: f64,
     gpu_short_name: String,
-}
-
-impl Default for TelemetrySampler {
-    fn default() -> Self {
-        Self::new()
-    }
+    gpu_thermal: GpuThermalReader,
+    pawnio: PawnIoThermalProvider,
 }
 
 impl TelemetrySampler {
-    pub fn new() -> Self {
+    pub fn new(simulate_no_pawnio: bool) -> Self {
         let raw_cpu = reg_read_sz(
             HKEY_LOCAL_MACHINE,
             "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
@@ -445,6 +598,9 @@ impl TelemetrySampler {
         let gpu_short_name = shorten_gpu_name(&gpu_name);
         let gpu_pdh = GpuPdhMonitor::open(gpu_luid);
         let disk_handle = DiskPerfHandle::open();
+        let gpu_thermal = GpuThermalReader::open();
+        let pawnio = PawnIoThermalProvider::open(&raw_cpu, simulate_no_pawnio);
+
         let mut sampler = Self {
             prev_idle: 0,
             prev_kernel: 0,
@@ -459,50 +615,69 @@ impl TelemetrySampler {
             gpu_pdh,
             gpu_vram_gb,
             gpu_short_name,
+            gpu_thermal,
+            pawnio,
         };
         let _ = sampler.sample();
         sampler
     }
 
+    pub fn reload_pawnio(&mut self, simulate_no_pawnio: bool) {
+        self.pawnio.reload(simulate_no_pawnio);
+    }
+
+    pub fn rediscover_ram_sensors(&mut self) {
+        self.pawnio.rediscover_ram_sensors();
+    }
+
     pub fn sample(&mut self) -> LiveTelemetry {
         let cpu_pct = self.sample_cpu_pct();
-        if self.cpu_ewma_pct <= 0.01 {
-            self.cpu_ewma_pct = cpu_pct;
-        } else {
-            self.cpu_ewma_pct = (0.28 * cpu_pct) + (0.72 * self.cpu_ewma_pct);
+        if let Some(c) = cpu_pct {
+            if self.cpu_ewma_pct <= 0.01 {
+                self.cpu_ewma_pct = c;
+            } else {
+                self.cpu_ewma_pct = (0.28 * c) + (0.72 * self.cpu_ewma_pct);
+            }
         }
         let (ram_used_gb, ram_total_gb, ram_pct) = sample_memory();
         let disk_active_pct = self.sample_disk_active_pct();
-        let gpu_usage_pct = self
-            .gpu_pdh
-            .as_mut()
-            .map(GpuPdhMonitor::sample_pct)
-            .unwrap_or(0.0);
+        let gpu_usage_pct = self.gpu_pdh.as_mut().and_then(GpuPdhMonitor::sample_pct);
+        let gpu_th = self.gpu_thermal.sample();
+        let pawn = self.pawnio.sample();
 
         LiveTelemetry {
             cpu_pct,
             cpu_sustained_pct: self.cpu_ewma_pct,
             cpu_model: self.cpu_model.clone(),
+            cpu_temp_c: pawn.cpu_temp_c,
+            cpu_temp_source: pawn.cpu_temp_source,
             ram_used_gb,
             ram_total_gb,
             ram_pct,
+            ram_temp_avg_c: pawn.ram_temp_avg_c,
+            ram_dimms_temp_c: pawn.ram_dimms_temp_c,
+            ram_temp_source: pawn.ram_temp_source,
             disk_active_pct,
             disk_model_label: String::new(),
             gpu_usage_pct,
             gpu_vram_gb: self.gpu_vram_gb,
             gpu_short_name: self.gpu_short_name.clone(),
+            gpu_temp_c: gpu_th.as_ref().map(|r| r.temp_c),
+            gpu_temp_source: gpu_th.map(|r| r.source),
             ssd_health_pct: None,
             ssd_temp_c: None,
+            ssd_temp_source: None,
+            pawnio_available: pawn.pawnio_available,
         }
     }
 
-    fn sample_cpu_pct(&mut self) -> f32 {
+    fn sample_cpu_pct(&mut self) -> Option<f32> {
         let mut idle = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
         let ok = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) };
         if ok.is_err() {
-            return 0.0;
+            return None;
         }
         let idle_u = ft_to_u64(idle);
         let kernel_u = ft_to_u64(kernel);
@@ -513,7 +688,7 @@ impl TelemetrySampler {
             self.prev_kernel = kernel_u;
             self.prev_user = user_u;
             self.has_cpu_prev = true;
-            return 0.0;
+            return Some(0.0);
         }
 
         let d_idle = idle_u.saturating_sub(self.prev_idle);
@@ -525,11 +700,11 @@ impl TelemetrySampler {
 
         let total = d_kernel.saturating_add(d_user);
         if total == 0 {
-            return 0.0;
+            return Some(0.0);
         }
         let busy = total.saturating_sub(d_idle);
         let pct = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
-        if pct < 0.2 { 0.0 } else { pct }
+        Some(if pct < 0.2 { 0.0 } else { pct })
     }
 
     fn sample_disk_active_pct(&mut self) -> Option<f32> {
@@ -539,8 +714,11 @@ impl TelemetrySampler {
         let times = match self.disk_handle.as_ref().and_then(DiskPerfHandle::query_times) {
             Some(t) => t,
             None => {
-                // Reintento limpio si el handle quedó invalidado
+                let prev_num = self.disk_handle.as_ref().map(|h| h.drive_num);
                 self.disk_handle = DiskPerfHandle::open();
+                if self.disk_handle.as_ref().map(|h| h.drive_num) != prev_num {
+                    self.has_disk_prev = false;
+                }
                 self.disk_handle.as_ref().and_then(DiskPerfHandle::query_times)?
             }
         };
@@ -567,7 +745,7 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-pub fn sample_memory() -> (f64, f64, f32) {
+pub fn sample_memory() -> (f64, f64, Option<f32>) {
     let mut mem = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
@@ -577,9 +755,9 @@ pub fn sample_memory() -> (f64, f64, f32) {
         let used_bytes = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys);
         let used_gb = (used_bytes as f64) / 1_073_741_824.0;
         let pct = ((used_bytes as f64 / mem.ullTotalPhys as f64) * 100.0).clamp(0.0, 100.0) as f32;
-        (used_gb, total_gb, pct)
+        (used_gb, total_gb, Some(pct))
     } else {
-        (0.0, 0.0, 0.0)
+        (0.0, 0.0, None)
     }
 }
 
@@ -722,50 +900,416 @@ pub fn get_fixed_ntfs_drives() -> Vec<(char, String, u64, u64)> {
     out
 }
 
-pub fn detect_pending_reboot_reasons_enum() -> Vec<PendingRebootReason> {
-    let mut reasons = Vec::new();
+/// Separa estrictamente reinicios reales del SO (`CBS`, `WindowsUpdate`, `UpdateExeVolatile`,
+/// cambio real de nombre de equipo) del ruido habitual de `PendingFileRenameOperations`.
+pub fn detect_pending_reboot_diagnostics() -> RebootProbeResult {
+    let mut real_reasons = Vec::new();
     if reg_key_exists(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending",
     ) {
-        reasons.push(PendingRebootReason::Cbs);
+        real_reasons.push(PendingRebootReason::Cbs);
     }
     if reg_key_exists(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired",
     ) {
-        reasons.push(PendingRebootReason::WindowsUpdate);
+        real_reasons.push(PendingRebootReason::WindowsUpdate);
     }
-    if let Some(ops) = reg_read_multi_sz(
+    if let Some(volatile) = reg_read_dword(
+        HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Updates",
+        "UpdateExeVolatile",
+    ) {
+        if volatile != 0 {
+            real_reasons.push(PendingRebootReason::UpdateExeVolatile);
+        }
+    }
+    let pending_name = reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+        "ComputerName",
+    );
+    let active_name = reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName",
+        "ComputerName",
+    );
+    if let (Some(p), Some(a)) = (pending_name, active_name) {
+        let pt = p.trim();
+        let at = a.trim();
+        if !pt.is_empty() && !at.is_empty() && !pt.eq_ignore_ascii_case(at) {
+            real_reasons.push(PendingRebootReason::ComputerRename);
+        }
+    }
+
+    let informational_pending_file_renames_count = reg_read_multi_sz(
         HKEY_LOCAL_MACHINE,
         "SYSTEM\\CurrentControlSet\\Control\\Session Manager",
         "PendingFileRenameOperations",
-    ) {
-        if !ops.is_empty() {
-            reasons.push(PendingRebootReason::PendingFileRenames);
-        }
+    )
+    .map(|ops| ops.len())
+    .unwrap_or(0);
+
+    RebootProbeResult {
+        real_reasons,
+        informational_pending_file_renames_count,
     }
-    reasons
 }
 
-pub fn count_minidumps() -> i32 {
+/// Clasificación pura de antigüedades de Minidumps (unit-testable sin tocar `C:\Windows\Minidump`).
+pub fn classify_minidump_ages(ages_days: &[f64]) -> MinidumpProbeResult {
+    let mut total = 0i32;
+    let mut recent_48h = 0i32;
+    let mut recent_7d = 0i32;
+    let mut latest: Option<f64> = None;
+
+    for &age in ages_days {
+        if !age.is_finite() || age < 0.0 {
+            continue;
+        }
+        total += 1;
+        if age <= MINIDUMP_RECENT_48H_DAYS {
+            recent_48h += 1;
+        }
+        if age <= MINIDUMP_RECENT_DAYS {
+            recent_7d += 1;
+        }
+        latest = Some(match latest {
+            Some(prev) => prev.min(age),
+            None => age,
+        });
+    }
+
+    MinidumpProbeResult {
+        total,
+        recent_48h,
+        recent_7d,
+        latest_age_days: latest.map(|d| (d * 10.0).round() / 10.0),
+    }
+}
+
+/// Inspecciona la marca temporal real (`modified()`) de cada `.dmp` en `C:\Windows\Minidump`.
+/// Separa volcados muy recientes (`<= 48 h`), semanales (`<= 7 d`) y antiguos (`> 7 d`).
+pub fn inspect_minidumps() -> MinidumpProbeResult {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
     let dir = PathBuf::from(windir).join("Minidump");
     let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
+        return MinidumpProbeResult::default();
     };
-    rd.filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(|x| x.eq_ignore_ascii_case("dmp"))
-                .unwrap_or(false)
-        })
-        .count() as i32
+    let now = SystemTime::now();
+    let mut ages = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_dmp = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("dmp"))
+            .unwrap_or(false);
+        if !is_dmp {
+            continue;
+        }
+        let age_days = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(|mtime| {
+                now.duration_since(mtime)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs_f64()
+                    / 86_400.0
+            })
+            .unwrap_or(999.0);
+        ages.push(age_days);
+    }
+    classify_minidump_ages(&ages)
 }
 
-pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Language) -> SystemSpecs {
+/// Resume de forma determinista el proveedor y `EventID` dominante (ej. `Kernel-Power (41) x11`).
+pub fn format_top_event_source(counts: &HashMap<(String, u16), u32>) -> Option<String> {
+    let ((provider, ev_id), count) = counts.iter().max_by(|(ka, ca), (kb, cb)| {
+        ca.cmp(cb)
+            .then_with(|| kb.0.cmp(&ka.0))
+            .then_with(|| kb.1.cmp(&ka.1))
+    })?;
+    if *count == 0 {
+        return None;
+    }
+    let short_prov = provider
+        .strip_prefix("Microsoft-Windows-")
+        .unwrap_or(provider.as_str())
+        .trim();
+    let label = if short_prov.is_empty() {
+        "System"
+    } else {
+        short_prov
+    };
+    Some(format!("{label} ({ev_id}) x{count}"))
+}
+
+/// Consulta nativa Win32 (`wevtapi.dll`, cero WMI) del Visor de eventos de Windows:
+/// - `System` (`Level=1`, 7 días): extrae en una sola pasada el conteo de 48 h, el de 7 d y el
+///   proveedor + `EventID` dominante mediante `EvtCreateRenderContext(EvtRenderContextSystem)`.
+/// - `Application` (7 días): restringido estrictamente a `Provider[@Name='Application Error']`
+///   con `EventID=1000` (excluye mensajes informativos/errores genéricos de `.NET Runtime` 1000).
+pub fn query_event_log_7d() -> EventLog7dSummary {
+    let (critical_system_7d, critical_system_48h, top_critical_source) =
+        query_system_critical_events(200);
+    let app_crashes_7d = count_evt_query(
+        "Application",
+        "*[System[Provider[@Name='Application Error'] and (EventID=1000) and (Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 604800000]]]",
+        200,
+    );
+    EventLog7dSummary {
+        critical_system_48h,
+        critical_system_7d,
+        top_critical_source,
+        app_crashes_7d,
+    }
+}
+
+fn query_system_critical_events(max_cap: i32) -> (Option<i32>, Option<i32>, Option<String>) {
+    let ch_w: Vec<u16> = "System\0".encode_utf16().collect();
+    let q_w: Vec<u16> =
+        "*[System[(Level=1) and TimeCreated[timediff(@SystemTime) <= 604800000]]]\0"
+            .encode_utf16()
+            .collect();
+    let query_handle = match unsafe {
+        EvtQuery(
+            EVT_HANDLE::default(),
+            PCWSTR(ch_w.as_ptr()),
+            PCWSTR(q_w.as_ptr()),
+            EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+        )
+    } {
+        Ok(h) if !h.is_invalid() && h.0 != 0 => h,
+        _ => return (None, None, None),
+    };
+
+    let render_ctx = unsafe { EvtCreateRenderContext(None, EvtRenderContextSystem.0) }.ok();
+
+    let now_unix_secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    let now_ft = now_unix_secs
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000);
+    let cutoff_48h_ft = now_ft.saturating_sub(48 * 3600 * 10_000_000);
+
+    let mut total_7d = 0i32;
+    let mut total_48h = 0i32;
+    let mut source_counts: HashMap<(String, u16), u32> = HashMap::new();
+    let mut render_buf = vec![0u64; 256];
+    let mut batch = [0isize; 32];
+
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe { EvtNext(query_handle, &mut batch, 250, 0, &mut returned) };
+        if ok.is_err() || returned == 0 {
+            break;
+        }
+        let n = (returned as usize).min(batch.len());
+        for &raw_ev in &batch[..n] {
+            if raw_ev == 0 {
+                continue;
+            }
+            let ev_h = EVT_HANDLE(raw_ev);
+            if let Some(ctx) = render_ctx {
+                if let Some((provider, ev_id, filetime)) =
+                    render_system_event_fields(ctx, ev_h, &mut render_buf)
+                {
+                    if filetime >= cutoff_48h_ft {
+                        total_48h = total_48h.saturating_add(1);
+                    }
+                    *source_counts.entry((provider, ev_id)).or_insert(0) += 1;
+                }
+            }
+            unsafe {
+                let _ = EvtClose(ev_h);
+            }
+        }
+        total_7d = total_7d.saturating_add(n as i32);
+        if total_7d >= max_cap {
+            break;
+        }
+    }
+
+    if let Some(ctx) = render_ctx {
+        unsafe {
+            let _ = EvtClose(ctx);
+        }
+    }
+    unsafe {
+        let _ = EvtClose(query_handle);
+    }
+
+    let top_source = format_top_event_source(&source_counts);
+    let out_48h = if render_ctx.is_some() {
+        Some(total_48h)
+    } else {
+        None
+    };
+    (Some(total_7d), out_48h, top_source)
+}
+
+fn render_system_event_fields(
+    render_ctx: EVT_HANDLE,
+    ev_handle: EVT_HANDLE,
+    buf_u64: &mut Vec<u64>,
+) -> Option<(String, u16, u64)> {
+    let mut buf_used = 0u32;
+    let mut prop_count = 0u32;
+    let mut res = unsafe {
+        EvtRender(
+            render_ctx,
+            ev_handle,
+            EvtRenderEventValues.0,
+            (buf_u64.len() * std::mem::size_of::<u64>()) as u32,
+            Some(buf_u64.as_mut_ptr() as *mut c_void),
+            &mut buf_used,
+            &mut prop_count,
+        )
+    };
+    if res.is_err() && buf_used > (buf_u64.len() * std::mem::size_of::<u64>()) as u32 {
+        let needed_u64 = (buf_used as usize).div_ceil(std::mem::size_of::<u64>());
+        if needed_u64 <= 16_384 {
+            buf_u64.resize(needed_u64, 0);
+            res = unsafe {
+                EvtRender(
+                    render_ctx,
+                    ev_handle,
+                    EvtRenderEventValues.0,
+                    (buf_u64.len() * std::mem::size_of::<u64>()) as u32,
+                    Some(buf_u64.as_mut_ptr() as *mut c_void),
+                    &mut buf_used,
+                    &mut prop_count,
+                )
+            };
+        }
+    }
+    if res.is_err() {
+        return None;
+    }
+
+    let variants_count = prop_count as usize;
+    let min_bytes = variants_count.saturating_mul(std::mem::size_of::<EVT_VARIANT>());
+    if variants_count <= EvtSystemTimeCreated.0 as usize
+        || min_bytes > buf_u64.len() * std::mem::size_of::<u64>()
+    {
+        return None;
+    }
+
+    let variants =
+        unsafe { std::slice::from_raw_parts(buf_u64.as_ptr() as *const EVT_VARIANT, variants_count) };
+
+    let prov_v = &variants[EvtSystemProviderName.0 as usize];
+    let provider = if (prov_v.Type & EVT_VARIANT_TYPE_MASK) == EvtVarTypeString.0 as u32 {
+        let ptr = unsafe { prov_v.Anonymous.StringVal };
+        if !ptr.is_null() {
+            unsafe { ptr.to_string() }.unwrap_or_else(|_| "System".to_string())
+        } else {
+            "System".to_string()
+        }
+    } else {
+        "System".to_string()
+    };
+
+    let id_v = &variants[EvtSystemEventID.0 as usize];
+    let event_id = if (id_v.Type & EVT_VARIANT_TYPE_MASK) == EvtVarTypeUInt16.0 as u32 {
+        unsafe { id_v.Anonymous.UInt16Val }
+    } else {
+        0
+    };
+
+    let time_v = &variants[EvtSystemTimeCreated.0 as usize];
+    let filetime = if (time_v.Type & EVT_VARIANT_TYPE_MASK) == EvtVarTypeFileTime.0 as u32 {
+        unsafe { time_v.Anonymous.FileTimeVal }
+    } else {
+        0
+    };
+
+    Some((provider, event_id, filetime))
+}
+
+/// Comprobación nativa ultraligera (SCM Win32, sin subprocesos) del estado del Firewall (`mpssvc`).
+/// Degrada limpiamente a `None` si el gestor de servicios no está disponible.
+pub fn query_firewall_service_running() -> Option<bool> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?;
+    if scm.is_invalid() {
+        return None;
+    }
+    let svc = unsafe { OpenServiceW(scm, w!("mpssvc"), SERVICE_QUERY_STATUS) };
+    let running = match svc {
+        Ok(h) if !h.is_invalid() => {
+            let mut status = SERVICE_STATUS::default();
+            let ok = unsafe { QueryServiceStatus(h, &mut status) }.is_ok();
+            unsafe {
+                let _ = CloseServiceHandle(h);
+            }
+            if ok {
+                Some(status.dwCurrentState == SERVICE_RUNNING)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    unsafe {
+        let _ = CloseServiceHandle(scm);
+    }
+    running
+}
+
+fn count_evt_query(channel: &str, xpath: &str, max_cap: i32) -> Option<i32> {
+    let ch_w: Vec<u16> = format!("{channel}\0").encode_utf16().collect();
+    let q_w: Vec<u16> = format!("{xpath}\0").encode_utf16().collect();
+    let query_handle = unsafe {
+        EvtQuery(
+            EVT_HANDLE::default(),
+            PCWSTR(ch_w.as_ptr()),
+            PCWSTR(q_w.as_ptr()),
+            EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+        )
+    }
+    .ok()?;
+    if query_handle.is_invalid() || query_handle.0 == 0 {
+        return None;
+    }
+
+    let mut total = 0i32;
+    let mut batch = [0isize; 32];
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe { EvtNext(query_handle, &mut batch, 250, 0, &mut returned) };
+        if ok.is_err() || returned == 0 {
+            break;
+        }
+        let n = (returned as usize).min(batch.len());
+        for &raw_ev in &batch[..n] {
+            if raw_ev != 0 {
+                unsafe {
+                    let _ = EvtClose(EVT_HANDLE(raw_ev));
+                }
+            }
+        }
+        total = total.saturating_add(n as i32);
+        if total >= max_cap {
+            break;
+        }
+    }
+
+    unsafe {
+        let _ = EvtClose(query_handle);
+    }
+    Some(total)
+}
+
+pub fn collect_system_specs_localized(
+    smart_summary: Option<&str>,
+    thermal: &SpecsThermalContext,
+    lang: Language,
+) -> SystemSpecs {
     let s = tr(lang);
 
     let product = reg_read_sz(
@@ -827,11 +1371,25 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
     let mut sys_info = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut sys_info) };
     let logical = sys_info.dwNumberOfProcessors;
-    let cpu_line = fmt_spec_cpu(lang, &cpu_brand, logical, mhz);
+    let mut cpu_line = fmt_spec_cpu(lang, &cpu_brand, logical, mhz);
+    append_thermal_suffix(
+        &mut cpu_line,
+        thermal.cpu_temp_c,
+        thermal.cpu_temp_source.as_deref(),
+        &[],
+        s.nd,
+    );
 
     let (gpu_name, gpu_vram_gb) = query_dxgi_primary_gpu();
     let gpu_driver = query_gpu_driver_version(&gpu_name).unwrap_or_else(|| s.nd.to_string());
-    let gpu_line = fmt_spec_gpu(lang, &gpu_name, gpu_vram_gb, &gpu_driver);
+    let mut gpu_line = fmt_spec_gpu(lang, &gpu_name, gpu_vram_gb, &gpu_driver);
+    append_thermal_suffix(
+        &mut gpu_line,
+        thermal.gpu_temp_c,
+        thermal.gpu_temp_source.as_deref(),
+        &[],
+        s.nd,
+    );
 
     let (_, ram_total_gb, _) = sample_memory();
     let mb_vendor = reg_read_sz(
@@ -853,10 +1411,18 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
     )
     .unwrap_or_default();
     let mobo_txt = format!("{mb_vendor} {mb_prod}").trim().to_string();
-    let ram_mobo_line = fmt_spec_ram_mobo(lang, ram_total_gb, &mobo_txt, &bios_ver);
+    let mut ram_mobo_line = fmt_spec_ram_mobo(lang, ram_total_gb, &mobo_txt, &bios_ver);
+    append_thermal_suffix(
+        &mut ram_mobo_line,
+        thermal.ram_temp_avg_c,
+        thermal.ram_temp_source.as_deref(),
+        &thermal.ram_dimms_temp_c,
+        s.nd,
+    );
 
     let drives = get_fixed_ntfs_drives();
     let mut system_drive_free_pct = -1i32;
+    let mut volumes = Vec::new();
     let sys_letter = std::env::var("SystemDrive")
         .ok()
         .and_then(|v| v.chars().next())
@@ -865,13 +1431,20 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
     let storage_parts: Vec<String> = drives
         .iter()
         .filter(|(_, _, _, tot)| *tot > 0)
-        .map(|(l, _, free, tot)| {
+        .map(|(l, fs_name, free, tot)| {
+            let free_pct = (((*free as f64) / (*tot as f64)) * 100.0).round() as i32;
             if l.to_ascii_uppercase() == sys_letter {
-                system_drive_free_pct =
-                    (((*free as f64) / (*tot as f64)) * 100.0).round() as i32;
+                system_drive_free_pct = free_pct;
             }
             let free_gb = (*free as f64) / 1_073_741_824.0;
             let tot_gb = (*tot as f64) / 1_073_741_824.0;
+            volumes.push(VolumeSpaceInfo {
+                letter: format!("{l}:"),
+                file_system: fs_name.clone(),
+                free_gb: (free_gb * 10.0).round() / 10.0,
+                total_gb: (tot_gb * 10.0).round() / 10.0,
+                free_pct,
+            });
             fmt_spec_storage_entry(lang, *l, free_gb, tot_gb)
         })
         .collect();
@@ -881,10 +1454,11 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
         storage_parts.join(" · ")
     };
 
-    let reboot_enums = detect_pending_reboot_reasons_enum();
-    let reboot_reasons: Vec<String> = reboot_enums
-        .into_iter()
-        .map(|r| pending_reboot_reason_label(lang, r).to_string())
+    let reboot_diag = detect_pending_reboot_diagnostics();
+    let reboot_reasons: Vec<String> = reboot_diag
+        .real_reasons
+        .iter()
+        .map(|&r| pending_reboot_reason_label(lang, r).to_string())
         .collect();
     let secure_boot = reg_read_dword(
         HKEY_LOCAL_MACHINE,
@@ -892,7 +1466,9 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
         "UEFISecureBootEnabled",
     );
     let firmware_reboot_line = fmt_spec_firmware_reboot(lang, secure_boot, &reboot_reasons);
-    let minidump_count = count_minidumps();
+    let minidumps = inspect_minidumps();
+    let event_log_7d = query_event_log_7d();
+    let firewall_service_ok = query_firewall_service_running();
     let smart_line = smart_summary
         .map(str::to_string)
         .unwrap_or_else(|| s.spec_smart_unavailable.to_string());
@@ -905,9 +1481,43 @@ pub fn collect_system_specs_localized(smart_summary: Option<&str>, lang: Languag
         storage_line,
         firmware_reboot_line,
         smart_line,
+        real_pending_reboot_enums: reboot_diag.real_reasons,
         pending_reboot_reasons: reboot_reasons,
-        minidump_count,
+        informational_pending_file_renames_count: reboot_diag
+            .informational_pending_file_renames_count,
+        minidumps,
+        event_log_7d,
+        firewall_service_ok,
+        volumes,
         system_drive_free_pct,
+    }
+}
+
+fn append_thermal_suffix(
+    line: &mut String,
+    temp_c: Option<i32>,
+    source: Option<&str>,
+    dimms: &[i32],
+    nd_label: &str,
+) {
+    match (temp_c, source) {
+        (Some(c), Some(src)) => {
+            if dimms.len() > 1 {
+                let list: Vec<String> = dimms.iter().map(|d| format!("{d}°C")).collect();
+                line.push_str(&format!(
+                    " | Temp: {c} °C ({}) [{src}]",
+                    list.join("/")
+                ));
+            } else {
+                line.push_str(&format!(" | Temp: {c} °C [{src}]"));
+            }
+        }
+        (Some(c), None) => {
+            line.push_str(&format!(" | Temp: {c} °C"));
+        }
+        (None, _) => {
+            line.push_str(&format!(" | Temp: {nd_label}"));
+        }
     }
 }
 
@@ -923,7 +1533,9 @@ fn query_gpu_driver_version(gpu_name: &str) -> Option<String> {
         }
         let full = format!("{base}\\{sub}");
         let desc = reg_read_sz(HKEY_LOCAL_MACHINE, &full, "DriverDesc").unwrap_or_default();
-        let ver = reg_read_sz(HKEY_LOCAL_MACHINE, &full, "DriverVersion")?;
+        let Some(ver) = reg_read_sz(HKEY_LOCAL_MACHINE, &full, "DriverVersion") else {
+            continue;
+        };
         let formatted = format_nvidia_or_raw_driver(&desc, &ver);
         if !target_lower.is_empty() && desc.to_ascii_lowercase().contains(&target_lower) {
             return Some(formatted);
@@ -1153,6 +1765,47 @@ mod tests {
             "AMD Ryzen 9 7950X3D 16-Core Processor"
         );
         assert_eq!(clean_cpu_model_name("   "), "CPU x64");
+    }
+
+    #[test]
+    fn classifies_minidump_ages_strictly_at_48h_and_7d_boundaries() {
+        let old_only = classify_minidump_ages(&[12.4, 45.0]);
+        assert_eq!(old_only.total, 2);
+        assert_eq!(old_only.recent_48h, 0);
+        assert_eq!(old_only.recent_7d, 0);
+        assert_eq!(old_only.latest_age_days, Some(12.4));
+
+        // 2.15 d (> 48 h, <= 7 d): cuenta en recent_7d pero NO en recent_48h
+        let isolated_over_48h = classify_minidump_ages(&[2.15]);
+        assert_eq!(isolated_over_48h.total, 1);
+        assert_eq!(isolated_over_48h.recent_48h, 0);
+        assert_eq!(isolated_over_48h.recent_7d, 1);
+        assert_eq!(isolated_over_48h.latest_age_days, Some(2.2));
+
+        let mixed = classify_minidump_ages(&[0.5, 2.0, 2.15, 7.0, 9.5]);
+        assert_eq!(mixed.total, 5);
+        assert_eq!(mixed.recent_48h, 2);
+        assert_eq!(mixed.recent_7d, 4);
+        assert_eq!(mixed.latest_age_days, Some(0.5));
+
+        let empty = classify_minidump_ages(&[]);
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.recent_48h, 0);
+        assert_eq!(empty.recent_7d, 0);
+        assert_eq!(empty.latest_age_days, None);
+    }
+
+    #[test]
+    fn formats_top_event_source_deterministically() {
+        let mut counts = HashMap::new();
+        counts.insert(("Microsoft-Windows-Kernel-Power".to_string(), 41u16), 11u32);
+        counts.insert(("Microsoft-Windows-Eventlog".to_string(), 6008u16), 2u32);
+        assert_eq!(
+            format_top_event_source(&counts).as_deref(),
+            Some("Kernel-Power (41) x11")
+        );
+        let empty: HashMap<(String, u16), u32> = HashMap::new();
+        assert_eq!(format_top_event_source(&empty), None);
     }
 
     #[test]

@@ -6,23 +6,139 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::changelog::{load_embedded_changelog, ChangelogDoc};
-use crate::core::{LogLevel, Profile, WorkerEvent};
+use crate::core::{LogLevel, Profile, WorkerEvent, TASK_KEYS};
 use crate::eta::ChronoFlowEtaEngine;
 use crate::hardware::{
-    format_disk_card_label, is_windows_dark_theme, DiskSmartSummary, LiveTelemetry, SystemSpecs,
+    format_disk_card_label, is_pawnio_simulated_absent, is_windows_dark_theme, DiskSmartSummary,
+    LiveTelemetry, PawnIoInstallOutcome, SpecsThermalContext, SystemSpecs,
 };
 use crate::i18n::{log_level_tag, tr, Language, LogMessage, StageId};
 use crate::metrics::{
-    assess_system_health, current_time_hms, load_metrics, load_settings, AppPaths, AppSettings,
-    SystemHealthState, SystemMetrics, ThemeMode,
+    evaluate_system_health, load_metrics, load_settings, ActionGuideId, AppPaths, AppSettings,
+    HealthFinding, HealthRuleSeverity, SystemHealthState, SystemMetrics, ThemeMode,
+    CPU_TEMP_WARN_C, GPU_TEMP_WARN_C, NVME_TEMP_WARN_C, RAM_TEMP_WARN_C,
 };
 use crate::ui::theme::Palette;
 use crate::APP_VERSION;
 
-/// Amortiguador de resorte crítico (*critically damped spring*) analítico exacto:
-/// - Continuidad $C^1$ (posición y velocidad continuas) entre muestras de 4 Hz renderizadas a 240 Hz.
-/// - Cero rebotes (*zero overshoot*) y estabilidad incondicional para cualquier `dt`.
-/// - Corte limpio a `0.0` en reposo para garantizar barras 100 % vacías/oscuras al `0 %` y retorno a `0 %` CPU.
+/// Duraciones asimétricas suaves estilo Windows 11 **Fluent 2 Motion**:
+/// - Flyouts (Perfil, menú `⋮`): apertura suave (~260 ms) y cierre fluido (~175 ms).
+/// - Menús popup / modales (Opciones, Novedades, Confirmación, PawnIO): apertura sedosa (~290 ms) y cierre suave (~195 ms).
+/// - Submenús desplegables en línea (Specs, Tareas, Registro, Dev): apertura (~270 ms) y cierre (~180 ms).
+pub const FLYOUT_OPEN_DUR_SEC: f32 = 0.260;
+pub const FLYOUT_CLOSE_DUR_SEC: f32 = 0.175;
+pub const POPUP_MODAL_OPEN_DUR_SEC: f32 = 0.290;
+pub const POPUP_MODAL_CLOSE_DUR_SEC: f32 = 0.195;
+pub const FLUENT_EXPAND_OPEN_SEC: f32 = 0.270;
+pub const FLUENT_EXPAND_CLOSE_SEC: f32 = 0.180;
+
+/// Evaluador exacto de curva Bézier cúbica CSS/WinUI (`cubic-bezier(x1, y1, x2, y2)`) sin asignaciones.
+#[inline]
+pub fn cubic_bezier_y(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let sample_x = |t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+    };
+    let sample_y = |t: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..10 {
+        let mid = (lo + hi) * 0.5;
+        if sample_x(mid) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sample_y((lo + hi) * 0.5).clamp(0.0, 1.0)
+}
+
+/// Normaliza la temperatura real de un componente (`°C`) a `[0.0, 1.0]` con tramos por banda:
+/// - `[floor_c .. med_c]` -> `[0.10 .. 0.46]` (zona normal: barra blanca)
+/// - `[med_c   .. high_c]` -> `[0.46 .. 0.74]` (zona media: degradado blanco -> amarillo)
+/// - `[high_c  .. max_c]` -> `[0.74 .. 1.00]` (zona alta: degradado amarillo -> rojo)
+pub fn normalize_component_temp_01(
+    temp_c: Option<i32>,
+    floor_c: f32,
+    med_c: f32,
+    high_c: f32,
+    max_c: f32,
+) -> f32 {
+    let Some(raw) = temp_c else {
+        return 0.0;
+    };
+    let t = raw as f32;
+    if t <= floor_c {
+        return 0.10;
+    }
+    if t <= med_c {
+        let k = (t - floor_c) / (med_c - floor_c).max(1.0);
+        0.10 + k * 0.36
+    } else if t <= high_c {
+        let k = (t - med_c) / (high_c - med_c).max(1.0);
+        0.46 + k * 0.28
+    } else {
+        let k = ((t - high_c) / (max_c - high_c).max(1.0)).clamp(0.0, 1.0);
+        0.74 + k * 0.26
+    }
+}
+
+/// Transición asimétrica determinista (0.0 -> 1.0) estilo Windows 11 **Fluent 2 Motion**.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlyoutTransition {
+    pub progress: f32,
+}
+
+impl FlyoutTransition {
+    pub fn step(&mut self, open: bool, dt: f32, open_dur: f32, close_dur: f32) -> bool {
+        let target = if open { 1.0 } else { 0.0 };
+        if (self.progress - target).abs() <= 0.0005 {
+            if (self.progress - target).abs() > f32::EPSILON {
+                self.progress = target;
+                return true;
+            }
+            return false;
+        }
+        if open {
+            self.progress = (self.progress + dt / open_dur.max(0.05)).min(1.0);
+        } else {
+            self.progress = (self.progress - dt / close_dur.max(0.05)).max(0.0);
+        }
+        true
+    }
+
+    pub fn eased(&self, open: bool) -> f32 {
+        let t = self.progress.clamp(0.0, 1.0);
+        if open {
+            // Fluent 2 Decelerate suave: respuesta ágil con frenado sedoso al asentarse
+            cubic_bezier_y(t, 0.16, 0.88, 0.24, 1.0)
+        } else {
+            // Fluent 2 Accelerate Exit suave: salida fluida sin corte brusco
+            1.0 - cubic_bezier_y(1.0 - t, 0.55, 0.0, 0.85, 0.45)
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.progress > 0.002
+    }
+
+    pub fn is_animating(&self, open: bool) -> bool {
+        let target = if open { 1.0 } else { 0.0 };
+        (self.progress - target).abs() > 0.0005
+    }
+}
+
+/// Amortiguador de resorte crítico (*critically damped spring*) analítico exacto a 240 Hz.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpringValue {
     pub value: f32,
@@ -55,7 +171,6 @@ impl SpringValue {
         self.value = next_val.clamp(0.0, 100.0);
         self.velocity = next_vel;
 
-        // Regla estricta: si decae hacia 0 %, anclar exactamente a 0.0 sin píxel residual
         if target <= 0.001 && self.value < 0.08 && self.velocity <= 0.0 {
             self.value = 0.0;
             self.velocity = 0.0;
@@ -77,12 +192,6 @@ pub enum RunVisualState {
     Error,
 }
 
-/// El aviso "Es seguro cerrar el programa" se muestra ÚNICAMENTE tras:
-/// 1. Cancelación manual (`Cancelled`)
-/// 2. Finalización por error (`Error`)
-/// 3. Finalización completa (`Completed`)
-///
-/// Permanece oculto en reposo al arrancar (`Idle`) y durante una ejecución activa (`Running`).
 pub fn should_show_safe_close_notice(run_state: RunVisualState) -> bool {
     matches!(
         run_state,
@@ -101,6 +210,7 @@ pub enum ScrollKind {
     Page,
     Log,
     Changelog,
+    Flyout,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -109,8 +219,117 @@ pub struct ScrollDrag {
     pub grab_offset_y: f32,
 }
 
-/// Entrada estructurada del Registro de Actividad que permite re-traducción instantánea
-/// al cambiar de idioma en Opciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionFlyoutKind {
+    Health,
+    OperationalWarnings,
+    CpuTemp,
+    RamTemp,
+    GpuTemp,
+    SsdAlert,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlyoutGuideItem {
+    pub severity: HealthRuleSeverity,
+    pub guide: ActionGuideId,
+    pub traceability: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PawnIoModalStatus {
+    Installing,
+    InstalledOk,
+    InstalledNeedsReboot,
+    BrowserFallback,
+}
+
+/// Acumulador de estadísticas de sesión (medias y picos de CPU/RAM/GPU y picos térmicos).
+#[derive(Debug, Clone, Default)]
+pub struct SessionHwAccumulator {
+    pub samples: u64,
+    cpu_sum: f64,
+    cpu_n: u64,
+    pub cpu_peak: Option<f32>,
+    ram_sum: f64,
+    ram_n: u64,
+    pub ram_peak: Option<f32>,
+    gpu_sum: f64,
+    gpu_n: u64,
+    pub gpu_peak: Option<f32>,
+    pub cpu_temp_peak: Option<i32>,
+    pub ram_temp_peak: Option<i32>,
+    pub gpu_temp_peak: Option<i32>,
+    pub ssd_temp_peak: Option<i32>,
+}
+
+impl SessionHwAccumulator {
+    pub fn record(&mut self, t: &LiveTelemetry) {
+        self.samples = self.samples.saturating_add(1);
+        if let Some(c) = t.cpu_pct {
+            self.cpu_sum += f64::from(c);
+            self.cpu_n += 1;
+            self.cpu_peak = Some(self.cpu_peak.map_or(c, |p| p.max(c)));
+        }
+        if let Some(r) = t.ram_pct {
+            self.ram_sum += f64::from(r);
+            self.ram_n += 1;
+            self.ram_peak = Some(self.ram_peak.map_or(r, |p| p.max(r)));
+        }
+        if let Some(g) = t.gpu_usage_pct {
+            self.gpu_sum += f64::from(g);
+            self.gpu_n += 1;
+            self.gpu_peak = Some(self.gpu_peak.map_or(g, |p| p.max(g)));
+        }
+        if let Some(tc) = t.cpu_temp_c {
+            self.cpu_temp_peak = Some(self.cpu_temp_peak.map_or(tc, |p| p.max(tc)));
+        }
+        if let Some(tc) = t.ram_temp_avg_c {
+            self.ram_temp_peak = Some(self.ram_temp_peak.map_or(tc, |p| p.max(tc)));
+        }
+        if let Some(tc) = t.gpu_temp_c {
+            self.gpu_temp_peak = Some(self.gpu_temp_peak.map_or(tc, |p| p.max(tc)));
+        }
+        if let Some(tc) = t.ssd_temp_c {
+            self.ssd_temp_peak = Some(self.ssd_temp_peak.map_or(tc, |p| p.max(tc)));
+        }
+    }
+
+    pub fn apply_to_metrics(&self, t: &LiveTelemetry, m: &mut SystemMetrics) {
+        let round1 = |v: f64| ((v * 10.0).round() / 10.0) as f32;
+        m.hardware_snapshot.session_samples = self.samples;
+        m.hardware_snapshot.cpu_avg_session_pct = (self.cpu_n > 0)
+            .then(|| round1(self.cpu_sum / (self.cpu_n as f64)));
+        m.hardware_snapshot.cpu_peak_session_pct = self.cpu_peak.map(|v| round1(f64::from(v)));
+        m.hardware_snapshot.ram_avg_session_pct = (self.ram_n > 0)
+            .then(|| round1(self.ram_sum / (self.ram_n as f64)));
+        m.hardware_snapshot.ram_peak_session_pct = self.ram_peak.map(|v| round1(f64::from(v)));
+        m.hardware_snapshot.gpu_avg_session_pct = (self.gpu_n > 0)
+            .then(|| round1(self.gpu_sum / (self.gpu_n as f64)));
+        m.hardware_snapshot.gpu_peak_session_pct = self.gpu_peak.map(|v| round1(f64::from(v)));
+
+        m.thermal.pawn_io_available = t.pawnio_available;
+        m.thermal.cpu_temp_c = t.cpu_temp_c;
+        m.thermal.cpu_temp_source = t.cpu_temp_source.map(str::to_string);
+        m.thermal.cpu_temp_peak_session_c = self.cpu_temp_peak.or(t.cpu_temp_c);
+        m.thermal.ram_temp_avg_c = t.ram_temp_avg_c;
+        m.thermal.ram_dimms_temp_c = t.ram_dimms_temp_c.clone();
+        m.thermal.ram_temp_source = t.ram_temp_source.map(str::to_string);
+        m.thermal.ram_temp_peak_session_c = self.ram_temp_peak.or(t.ram_temp_avg_c);
+        m.thermal.gpu_temp_c = t.gpu_temp_c;
+        m.thermal.gpu_temp_source = t.gpu_temp_source.map(str::to_string);
+        m.thermal.gpu_temp_peak_session_c = self.gpu_temp_peak.or(t.gpu_temp_c);
+        if let Some(sc) = t.ssd_temp_c {
+            m.thermal.ssd_temp_c = Some(sc);
+            m.ssd_temp_c = sc;
+        }
+        if let Some(ref ssrc) = t.ssd_temp_source {
+            m.thermal.ssd_temp_source = Some(ssrc.clone());
+        }
+        m.thermal.ssd_temp_peak_session_c = self.ssd_temp_peak.or(m.thermal.ssd_temp_c);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub ts: String,
@@ -144,19 +363,26 @@ pub enum HwProbeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitId {
     StatePill,
+    HealthActionMenu,
     BtnRefresh,
     BtnOptions,
-    /// Tarjetas pasivas de sensores (0=CPU, 1=RAM, 2=Disco, 3=GPU) para sutil borde Fluent en hover.
+    /// Botones aislados `⋮` en tarjetas con alerta térmica / SMART (prioridad sobre la tarjeta).
+    CpuTempWarnMenu,
+    RamTempWarnMenu,
+    GpuTempWarnMenu,
+    SsdAlertMenu,
+    /// Tarjetas pasivas de sensores (0=CPU, 1=RAM, 2=Disco, 3=GPU).
     HwTile(usize),
-    /// Botón específico de actualizar disco dentro de la tarjeta Salud del disco.
+    /// Botón específico de actualizar disco (`↻`) dentro de la tarjeta Salud del disco.
     SsdQuickCheck,
-    /// Contenedor pasivo de la tarjeta Salud del disco (desacoplado de `SsdQuickCheck` y `BtnRefresh`).
+    /// Contenedor pasivo de la tarjeta Salud del disco.
     SsdCard,
     ToggleSpecs,
     // DevTools
     DevClose,
     DevSimMode,
     DevVerbose,
+    DevSimNoPawnIo,
     DevOpenLogs,
     DevForceSmart,
     DevExportDiag,
@@ -167,8 +393,9 @@ pub enum HitId {
     BtnOptimize,
     ToggleTasks,
     TaskCheck(usize),
-    // Log
+    // Log & operational warnings
     ToggleLog,
+    OperationalWarnMenu,
     LogScrollThumb,
     LogScrollTrack,
     // Page scrollbar
@@ -178,6 +405,12 @@ pub enum HitId {
     BtnBackground,
     BtnCancel,
     BtnRun,
+    // Actionable ⋮ Flyout
+    ActionFlyoutBody,
+    ActionFlyoutScrim,
+    ActionFlyoutClose,
+    ActionFlyoutScrollThumb,
+    ActionFlyoutScrollTrack,
     // Options Modal
     OptionsCardBody,
     OptionsScrim,
@@ -194,6 +427,7 @@ pub enum HitId {
     OptExportDiag,
     OptViewChangelog,
     OptToggleDevTools,
+    OptInstallPawnIo,
     // Changelog Modal
     ChangelogCardBody,
     ChangelogScrim,
@@ -205,6 +439,13 @@ pub enum HitId {
     ConfirmScrim,
     ConfirmAccept,
     ConfirmCancel,
+    // PawnIO Setup Modal
+    PawnIoCardBody,
+    PawnIoScrim,
+    PawnIoClose,
+    PawnIoInstall,
+    PawnIoLater,
+    PawnIoDismissChk,
 }
 
 pub struct AppState {
@@ -215,6 +456,7 @@ pub struct AppState {
     pub health_state: SystemHealthState,
     pub health_score: u8,
     pub health_reasons: Vec<String>,
+    pub health_findings: Vec<HealthFinding>,
     pub palette: Palette,
     pub dpi_scale: f32,
     pub changelog: ChangelogDoc,
@@ -222,7 +464,7 @@ pub struct AppState {
     pub profile: Profile,
     pub tasks: [bool; 12],
 
-    // Paneles desplegables y modales (colapsados/ocultos por defecto)
+    // Paneles desplegables, flyouts `⋮` y modales
     pub specs_expanded: bool,
     pub tasks_expanded: bool,
     pub log_expanded: bool,
@@ -231,17 +473,24 @@ pub struct AppState {
     pub changelog_open: bool,
     pub profile_dropdown_open: bool,
     pub confirm_pending: Option<PendingAction>,
+    pub active_flyout: Option<ActionFlyoutKind>,
+    pub last_flyout_kind: ActionFlyoutKind,
+    pub pawnio_modal_open: bool,
+    pub pawnio_install_busy: bool,
+    pub pawnio_modal_status: Option<PawnIoModalStatus>,
 
-    // Animaciones suaves 240 Hz de paneles, modales, tooltips, checkboxes y respuesta táctil
-    pub specs_anim: f32,
-    pub tasks_anim: f32,
-    pub log_anim: f32,
-    pub dev_anim: f32,
+    // Animaciones 240 Hz: Fluent 2 Motion asimétricas en submenús desplegables y flyouts
+    pub specs_tr: FlyoutTransition,
+    pub tasks_tr: FlyoutTransition,
+    pub log_tr: FlyoutTransition,
+    pub dev_tr: FlyoutTransition,
     pub dropdown_arrow_anim: f32,
-    pub dropdown_anim: f32,
-    pub options_anim: f32,
-    pub changelog_anim: f32,
-    pub confirm_anim: f32,
+    pub dropdown_tr: FlyoutTransition,
+    pub flyout_tr: FlyoutTransition,
+    pub options_tr: FlyoutTransition,
+    pub changelog_tr: FlyoutTransition,
+    pub confirm_tr: FlyoutTransition,
+    pub pawnio_tr: FlyoutTransition,
     pub state_tooltip_anim: f32,
     pub profile_tooltip_anim: f32,
     pub tooltip_profile_preview: Profile,
@@ -262,9 +511,11 @@ pub struct AppState {
     pub simulation_mode: bool,
     pub verbose: bool,
     pub dev_error_test: bool,
+    pub dev_sim_no_pawnio: bool,
 
-    // Telemetría 4 Hz y barras con amortiguación crítica a 240 Hz
+    // Telemetría 4 Hz, acumulador de sesión y barras con amortiguación crítica a 240 Hz
     pub telemetry: LiveTelemetry,
+    pub session_hw: SessionHwAccumulator,
     pub specs: SystemSpecs,
     pub primary_ssd: Option<DiskSmartSummary>,
     pub cpu_spring: SpringValue,
@@ -272,8 +523,13 @@ pub struct AppState {
     pub disk_spring: SpringValue,
     pub gpu_spring: SpringValue,
     pub ssd_spring: SpringValue,
+    // Barras térmicas normalizadas (0..100) con resorte amortiguado a 240 Hz
+    pub cpu_temp_spring: SpringValue,
+    pub ram_temp_spring: SpringValue,
+    pub gpu_temp_spring: SpringValue,
+    pub ssd_temp_spring: SpringValue,
 
-    // Animaciones completamente independientes para cada botón de actualizar (ciclo mínimo >= 360°)
+    // Animaciones independientes de los botones actualizar (↻)
     pub refresh_busy: bool,
     pub refresh_spin_phase: f32,
     pub refresh_min_spin: f32,
@@ -281,7 +537,7 @@ pub struct AppState {
     pub ssd_spin_phase: f32,
     pub ssd_min_spin: f32,
 
-    // Progreso, ETA ChronoFlow v3, modo segundo plano y estado visual
+    // Progreso, ETA ChronoFlow v4, modo segundo plano y estado visual
     pub eta: ChronoFlowEtaEngine,
     pub run_state: RunVisualState,
     pub background_mode: bool,
@@ -303,7 +559,7 @@ pub struct AppState {
     pub has_real_sub_progress: bool,
     pub stage_sub_pct: f64,
 
-    // Registro de actividad estructurado, changelog y scroll cinético (100% opaco en Direct2D)
+    // Registro de actividad estructurado, changelog, flyout y scroll cinético
     pub log_lines: Vec<LogEntry>,
     pub log_scroll_y: f32,
     pub log_scroll_target: f32,
@@ -312,6 +568,9 @@ pub struct AppState {
     pub changelog_scroll_y: f32,
     pub changelog_scroll_target: f32,
     pub changelog_max_scroll: f32,
+    pub flyout_scroll_y: f32,
+    pub flyout_scroll_target: f32,
+    pub flyout_max_scroll: f32,
     pub page_scroll_y: f32,
     pub page_scroll_target: f32,
     pub page_max_scroll: f32,
@@ -321,15 +580,18 @@ pub struct AppState {
     pub pressed_hit: Option<HitId>,
     pub drag_scroll: Option<ScrollDrag>,
 
-    // Hilos en segundo plano (worker de mantenimiento, sonda SMART y muestreador de telemetría/GPU)
+    // Hilos en segundo plano
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub background_flag: Option<Arc<AtomicBool>>,
     pub worker_rx: Option<Receiver<WorkerEvent>>,
     pub hw_rx: Option<Receiver<HwProbeResult>>,
     pub telemetry_rx: Option<Receiver<LiveTelemetry>>,
     pub telemetry_trigger: Option<Arc<AtomicBool>>,
+    pub telemetry_reload_pawnio: Option<Arc<AtomicBool>>,
+    pub telemetry_sim_no_pawnio: Option<Arc<AtomicBool>>,
     pub telemetry_stop: Option<Arc<AtomicBool>>,
     pub window_minimized: Option<Arc<AtomicBool>>,
+    pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
 }
 
 impl AppState {
@@ -338,7 +600,7 @@ impl AppState {
         let settings = load_settings(&paths.settings_path);
         let resolved_lang = settings.language.resolve();
         let metrics = load_metrics(&paths.metrics_path, resolved_lang);
-        let assessment = assess_system_health(&metrics, resolved_lang);
+        let assessment = evaluate_system_health(&metrics, resolved_lang);
         let is_dark = Self::resolve_dark_theme(settings.theme_mode);
         let palette = Palette::for_dark(is_dark);
         let changelog = load_embedded_changelog(resolved_lang);
@@ -348,14 +610,21 @@ impl AppState {
         if metrics.ssd_health_pct >= 0 {
             telemetry.ssd_health_pct = Some(metrics.ssd_health_pct as u8);
         }
-        if metrics.ssd_temp_c > 0 {
-            telemetry.ssd_temp_c = Some(metrics.ssd_temp_c);
+        if let Some(sc) = metrics
+            .thermal
+            .ssd_temp_c
+            .or_else(|| (metrics.ssd_temp_c > 0).then_some(metrics.ssd_temp_c))
+        {
+            telemetry.ssd_temp_c = Some(sc);
         }
+        telemetry.ssd_temp_source = metrics.thermal.ssd_temp_source.clone();
         if !metrics.ssd_model.is_empty() {
             telemetry.disk_model_label =
                 format_disk_card_label(&metrics.ssd_model, 0, s.hw_disk_fallback);
         }
         let ssd_initial = telemetry.ssd_health_pct.map(f32::from).unwrap_or(0.0);
+        let ssd_temp_initial =
+            normalize_component_temp_01(telemetry.ssd_temp_c, 20.0, 52.0, 66.0, 82.0) * 100.0;
 
         let profile = Profile::Estandar;
         let tasks = profile.default_tasks();
@@ -365,6 +634,7 @@ impl AppState {
         }
 
         let (pill_bg, pill_fg, pill_bd) = target_pill_colors(&palette, assessment.state);
+        let env_sim_no_pawnio = is_pawnio_simulated_absent(false);
 
         Self {
             paths,
@@ -374,6 +644,7 @@ impl AppState {
             health_state: assessment.state,
             health_score: assessment.score,
             health_reasons: assessment.reasons,
+            health_findings: assessment.findings,
             palette,
             dpi_scale,
             changelog,
@@ -387,19 +658,26 @@ impl AppState {
             changelog_open: false,
             profile_dropdown_open: false,
             confirm_pending: None,
-            specs_anim: 0.0,
-            tasks_anim: 0.0,
-            log_anim: 0.0,
-            dev_anim: 0.0,
+            active_flyout: None,
+            last_flyout_kind: ActionFlyoutKind::Health,
+            pawnio_modal_open: false,
+            pawnio_install_busy: false,
+            pawnio_modal_status: None,
+            specs_tr: FlyoutTransition::default(),
+            tasks_tr: FlyoutTransition::default(),
+            log_tr: FlyoutTransition::default(),
+            dev_tr: FlyoutTransition::default(),
             dropdown_arrow_anim: 0.0,
-            dropdown_anim: 0.0,
-            options_anim: 0.0,
-            changelog_anim: 0.0,
-            confirm_anim: 0.0,
+            dropdown_tr: FlyoutTransition::default(),
+            flyout_tr: FlyoutTransition::default(),
+            options_tr: FlyoutTransition::default(),
+            changelog_tr: FlyoutTransition::default(),
+            confirm_tr: FlyoutTransition::default(),
+            pawnio_tr: FlyoutTransition::default(),
             state_tooltip_anim: 0.0,
             profile_tooltip_anim: 0.0,
             tooltip_profile_preview: profile,
-            hover_anim: HashMap::with_capacity(12),
+            hover_anim: HashMap::with_capacity(16),
             press_anim: HashMap::with_capacity(4),
             task_check_anim,
             status_bg_color: palette.status_blue,
@@ -412,7 +690,9 @@ impl AppState {
             simulation_mode: false,
             verbose: false,
             dev_error_test: false,
+            dev_sim_no_pawnio: env_sim_no_pawnio,
             telemetry,
+            session_hw: SessionHwAccumulator::default(),
             specs: SystemSpecs::loading(resolved_lang),
             primary_ssd: None,
             cpu_spring: SpringValue::new(0.0),
@@ -420,6 +700,10 @@ impl AppState {
             disk_spring: SpringValue::new(0.0),
             gpu_spring: SpringValue::new(0.0),
             ssd_spring: SpringValue::new(ssd_initial),
+            cpu_temp_spring: SpringValue::new(0.0),
+            ram_temp_spring: SpringValue::new(0.0),
+            gpu_temp_spring: SpringValue::new(0.0),
+            ssd_temp_spring: SpringValue::new(ssd_temp_initial),
             refresh_busy: false,
             refresh_spin_phase: 0.0,
             refresh_min_spin: 0.0,
@@ -454,6 +738,9 @@ impl AppState {
             changelog_scroll_y: 0.0,
             changelog_scroll_target: 0.0,
             changelog_max_scroll: 0.0,
+            flyout_scroll_y: 0.0,
+            flyout_scroll_target: 0.0,
+            flyout_max_scroll: 0.0,
             page_scroll_y: 0.0,
             page_scroll_target: 0.0,
             page_max_scroll: 0.0,
@@ -466,8 +753,11 @@ impl AppState {
             hw_rx: None,
             telemetry_rx: None,
             telemetry_trigger: None,
+            telemetry_reload_pawnio: None,
+            telemetry_sim_no_pawnio: None,
             telemetry_stop: None,
             window_minimized: None,
+            pawnio_install_rx: None,
         }
     }
 
@@ -495,6 +785,247 @@ impl AppState {
         self.ssd_spring.value
     }
 
+    pub fn cpu_temp_target_100(&self) -> f32 {
+        normalize_component_temp_01(self.telemetry.cpu_temp_c, 25.0, 68.0, 85.0, 98.0) * 100.0
+    }
+
+    pub fn ram_temp_target_100(&self) -> f32 {
+        normalize_component_temp_01(self.telemetry.ram_temp_avg_c, 20.0, 45.0, 55.0, 68.0) * 100.0
+    }
+
+    pub fn gpu_temp_target_100(&self) -> f32 {
+        normalize_component_temp_01(self.telemetry.gpu_temp_c, 25.0, 65.0, 80.0, 95.0) * 100.0
+    }
+
+    pub fn ssd_temp_target_100(&self) -> f32 {
+        normalize_component_temp_01(self.telemetry.ssd_temp_c, 20.0, 52.0, 66.0, 82.0) * 100.0
+    }
+
+    pub fn cpu_temp_norm_01(&self) -> f32 {
+        (self.cpu_temp_spring.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn ram_temp_norm_01(&self) -> f32 {
+        (self.ram_temp_spring.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn gpu_temp_norm_01(&self) -> f32 {
+        (self.gpu_temp_spring.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn ssd_temp_norm_01(&self) -> f32 {
+        (self.ssd_temp_spring.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    pub fn has_health_menu(&self) -> bool {
+        self.health_state != SystemHealthState::Optimo
+    }
+
+    pub fn has_operational_warnings(&self) -> bool {
+        !self
+            .metrics
+            .stability_diagnostics
+            .last_run_operational_warnings
+            .is_empty()
+    }
+
+    pub fn operational_warnings_count(&self) -> usize {
+        self.metrics
+            .stability_diagnostics
+            .last_run_operational_warnings
+            .len()
+    }
+
+    pub fn has_cpu_temp_alert(&self) -> bool {
+        self.telemetry
+            .cpu_temp_c
+            .map(|c| c >= CPU_TEMP_WARN_C)
+            .unwrap_or(false)
+    }
+
+    pub fn has_ram_temp_alert(&self) -> bool {
+        self.telemetry
+            .ram_temp_avg_c
+            .map(|c| c >= RAM_TEMP_WARN_C)
+            .unwrap_or(false)
+    }
+
+    pub fn has_gpu_temp_alert(&self) -> bool {
+        self.telemetry
+            .gpu_temp_c
+            .map(|c| c >= GPU_TEMP_WARN_C)
+            .unwrap_or(false)
+    }
+
+    pub fn has_ssd_alert(&self) -> bool {
+        self.metrics.ssd_critical_warning != 0
+            || self.metrics.ssd_media_errors > 0
+            || (self.metrics.ssd_health_pct >= 0 && self.metrics.ssd_health_pct < 80)
+            || self
+                .telemetry
+                .ssd_temp_c
+                .map(|c| c >= NVME_TEMP_WARN_C)
+                .unwrap_or(false)
+    }
+
+    pub fn current_thermal_context(&self) -> SpecsThermalContext {
+        SpecsThermalContext {
+            cpu_temp_c: self.telemetry.cpu_temp_c,
+            cpu_temp_source: self.telemetry.cpu_temp_source.map(str::to_string),
+            ram_temp_avg_c: self.telemetry.ram_temp_avg_c,
+            ram_dimms_temp_c: self.telemetry.ram_dimms_temp_c.clone(),
+            ram_temp_source: self.telemetry.ram_temp_source.map(str::to_string),
+            gpu_temp_c: self.telemetry.gpu_temp_c,
+            gpu_temp_source: self.telemetry.gpu_temp_source.map(str::to_string),
+        }
+    }
+
+    /// Devuelve la lista de guías activas para el flyout `⋮` (mantiene contenido durante cierre).
+    pub fn active_flyout_items(&self) -> Vec<FlyoutGuideItem> {
+        let kind = self.active_flyout.unwrap_or(self.last_flyout_kind);
+        match kind {
+            ActionFlyoutKind::Health => self
+                .health_findings
+                .iter()
+                .filter(|f| f.degrades_global_state)
+                .filter_map(|f| {
+                    f.guide.map(|g| FlyoutGuideItem {
+                        severity: f.severity,
+                        guide: g,
+                        traceability: f.traceability.clone(),
+                    })
+                })
+                .collect(),
+            ActionFlyoutKind::OperationalWarnings => self
+                .metrics
+                .stability_diagnostics
+                .last_run_operational_warnings
+                .iter()
+                .map(|w| FlyoutGuideItem {
+                    severity: HealthRuleSeverity::Warning,
+                    guide: w.code.guide_id(),
+                    traceability: format!("{} · {}", w.stage, w.detail),
+                })
+                .collect(),
+            ActionFlyoutKind::CpuTemp => {
+                let c = self.telemetry.cpu_temp_c.unwrap_or(CPU_TEMP_WARN_C);
+                let src = self.telemetry.cpu_temp_source.unwrap_or("PawnIO");
+                let sev = if c >= crate::metrics::CPU_TEMP_CRIT_C {
+                    HealthRuleSeverity::Critical
+                } else {
+                    HealthRuleSeverity::Warning
+                };
+                vec![FlyoutGuideItem {
+                    severity: sev,
+                    guide: ActionGuideId::CpuTempHigh,
+                    traceability: format!("{c} °C [{src}]"),
+                }]
+            }
+            ActionFlyoutKind::RamTemp => {
+                let c = self.telemetry.ram_temp_avg_c.unwrap_or(RAM_TEMP_WARN_C);
+                let src = self.telemetry.ram_temp_source.unwrap_or("PawnIO SMBus");
+                let sev = if c >= crate::metrics::RAM_TEMP_CRIT_C {
+                    HealthRuleSeverity::Critical
+                } else {
+                    HealthRuleSeverity::Warning
+                };
+                let trace = if self.telemetry.ram_dimms_temp_c.len() > 1 {
+                    let list: Vec<String> = self
+                        .telemetry
+                        .ram_dimms_temp_c
+                        .iter()
+                        .map(|d| format!("{d}°C"))
+                        .collect();
+                    format!("{c} °C ({}) [{src}]", list.join("/"))
+                } else {
+                    format!("{c} °C [{src}]")
+                };
+                vec![FlyoutGuideItem {
+                    severity: sev,
+                    guide: ActionGuideId::RamTempHigh,
+                    traceability: trace,
+                }]
+            }
+            ActionFlyoutKind::GpuTemp => {
+                let c = self.telemetry.gpu_temp_c.unwrap_or(GPU_TEMP_WARN_C);
+                let src = self.telemetry.gpu_temp_source.unwrap_or("NVML");
+                let sev = if c >= crate::metrics::GPU_TEMP_CRIT_C {
+                    HealthRuleSeverity::Critical
+                } else {
+                    HealthRuleSeverity::Warning
+                };
+                vec![FlyoutGuideItem {
+                    severity: sev,
+                    guide: ActionGuideId::GpuTempHigh,
+                    traceability: format!("{c} °C [{src}]"),
+                }]
+            }
+            ActionFlyoutKind::SsdAlert => {
+                let items: Vec<FlyoutGuideItem> = self
+                    .health_findings
+                    .iter()
+                    .filter(|f| {
+                        f.degrades_global_state
+                            && matches!(
+                                f.guide,
+                                Some(
+                                    ActionGuideId::SsdSmartCritical
+                                        | ActionGuideId::SsdHealthCritical
+                                        | ActionGuideId::SsdHealthWear
+                                        | ActionGuideId::SsdMediaErrors
+                                        | ActionGuideId::SsdTempHigh
+                                )
+                            )
+                    })
+                    .filter_map(|f| {
+                        f.guide.map(|g| FlyoutGuideItem {
+                            severity: f.severity,
+                            guide: g,
+                            traceability: f.traceability.clone(),
+                        })
+                    })
+                    .collect();
+                items
+            }
+        }
+    }
+
+    pub fn open_flyout(&mut self, kind: ActionFlyoutKind) {
+        if self.active_flyout == Some(kind) {
+            self.active_flyout = None;
+        } else {
+            self.active_flyout = Some(kind);
+            self.last_flyout_kind = kind;
+            self.flyout_scroll_y = 0.0;
+            self.flyout_scroll_target = 0.0;
+            self.profile_dropdown_open = false;
+        }
+    }
+
+    /// Estima la duración total de un perfil a partir de los EMA calibrados en `system_metrics.json`.
+    pub fn estimated_profile_eta_sec(&self, profile: Profile) -> f64 {
+        let defaults = profile.default_tasks();
+        let mut total = self
+            .metrics
+            .task_durations_ema
+            .get("RPT")
+            .copied()
+            .unwrap_or(0.5)
+            .max(crate::eta::MIN_STAGE_SEC);
+        for (i, &en) in defaults.iter().enumerate() {
+            if en {
+                total += self
+                    .metrics
+                    .task_durations_ema
+                    .get(TASK_KEYS[i])
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(crate::eta::MIN_STAGE_SEC);
+            }
+        }
+        total
+    }
+
     pub fn resolve_dark_theme(mode: ThemeMode) -> bool {
         match mode {
             ThemeMode::Auto => is_windows_dark_theme(),
@@ -506,7 +1037,6 @@ impl AppState {
     pub fn refresh_palette(&mut self) {
         let dark = Self::resolve_dark_theme(self.settings.theme_mode);
         self.palette = Palette::for_dark(dark);
-        // Al cambiar de tema claro/oscuro, sincronizar colores inmediatamente para evitar parpadeos
         let (sb_bg, sb_bd, sb_fg) = target_status_colors(&self.palette, self.run_state);
         self.status_bg_color = sb_bg;
         self.status_bd_color = sb_bd;
@@ -519,10 +1049,16 @@ impl AppState {
     }
 
     pub fn refresh_health_evaluation(&mut self) {
-        let a = assess_system_health(&self.metrics, self.resolved_lang);
+        let a = evaluate_system_health(&self.metrics, self.resolved_lang);
         self.health_state = a.state;
         self.health_score = a.score;
         self.health_reasons = a.reasons;
+        self.health_findings = a.findings;
+        if self.active_flyout == Some(ActionFlyoutKind::Health)
+            && self.health_state == SystemHealthState::Optimo
+        {
+            self.active_flyout = None;
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -550,7 +1086,7 @@ impl AppState {
     }
 
     pub fn push_log_msg(&mut self, level: LogLevel, message: LogMessage) {
-        self.push_log_entry(current_time_hms(), level, message);
+        self.push_log_entry(crate::metrics::current_time_hms(), level, message);
     }
 
     pub fn push_log_entry(&mut self, ts: String, level: LogLevel, message: LogMessage) {
@@ -563,16 +1099,22 @@ impl AppState {
         }
     }
 
+    fn has_any_overlay_open(&self) -> bool {
+        self.options_open
+            || self.changelog_open
+            || self.confirm_pending.is_some()
+            || self.pawnio_modal_open
+            || self.active_flyout.is_some()
+    }
+
     fn want_state_tooltip(&self) -> bool {
         self.hover_hit == Some(HitId::StatePill)
-            && !self.options_open
-            && !self.changelog_open
+            && !self.has_any_overlay_open()
             && !self.profile_dropdown_open
-            && self.confirm_pending.is_none()
     }
 
     fn want_profile_tooltip(&self) -> Option<Profile> {
-        if self.options_open || self.changelog_open || self.confirm_pending.is_some() {
+        if self.has_any_overlay_open() {
             return None;
         }
         match self.hover_hit {
@@ -585,16 +1127,16 @@ impl AppState {
     }
 
     pub fn needs_animation(&self) -> bool {
-        let ssd_target = self.telemetry.ssd_health_pct.map(f32::from).unwrap_or(0.0);
+        let cpu_target = self.telemetry.cpu_pct.unwrap_or(0.0);
+        let ram_target = self.telemetry.ram_pct.unwrap_or(0.0);
         let disk_target = self.telemetry.disk_active_pct.unwrap_or(0.0);
-        let specs_t = if self.specs_expanded { 1.0 } else { 0.0 };
-        let tasks_t = if self.tasks_expanded { 1.0 } else { 0.0 };
-        let log_t = if self.log_expanded { 1.0 } else { 0.0 };
-        let dev_t = if self.dev_tools_open { 1.0 } else { 0.0 };
+        let gpu_target = self.telemetry.gpu_usage_pct.unwrap_or(0.0);
+        let ssd_target = self.telemetry.ssd_health_pct.map(f32::from).unwrap_or(0.0);
+        let cpu_t_target = self.cpu_temp_target_100();
+        let ram_t_target = self.ram_temp_target_100();
+        let gpu_t_target = self.gpu_temp_target_100();
+        let ssd_t_target = self.ssd_temp_target_100();
         let dd_t = if self.profile_dropdown_open { 1.0 } else { 0.0 };
-        let opt_t = if self.options_open { 1.0 } else { 0.0 };
-        let chg_t = if self.changelog_open { 1.0 } else { 0.0 };
-        let cnf_t = if self.confirm_pending.is_some() { 1.0 } else { 0.0 };
         let st_tip_t = if self.want_state_tooltip() { 1.0 } else { 0.0 };
         let pr_tip_t = if self.want_profile_tooltip().is_some() { 1.0 } else { 0.0 };
 
@@ -635,42 +1177,45 @@ impl AppState {
         self.is_running()
             || self.is_refresh_spinning()
             || self.is_ssd_spinning()
+            || self.pawnio_install_busy
             || hover_pending
             || press_pending
             || check_pending
             || colors_pending
             || (self.progress_display - self.progress_target).abs() > 0.04
-            || !self.cpu_spring.is_settled(self.telemetry.cpu_pct, 0.06, 0.35)
-            || !self.ram_spring.is_settled(self.telemetry.ram_pct, 0.06, 0.35)
-            || !self.disk_spring.is_settled(disk_target, 0.06, 0.35)
-            || !self
-                .gpu_spring
-                .is_settled(self.telemetry.gpu_usage_pct, 0.06, 0.35)
+            || !self.cpu_spring.is_settled(cpu_target, 0.15, 0.70)
+            || !self.ram_spring.is_settled(ram_target, 0.15, 0.70)
+            || !self.disk_spring.is_settled(disk_target, 0.15, 0.70)
+            || !self.gpu_spring.is_settled(gpu_target, 0.15, 0.70)
             || (self.telemetry.ssd_health_pct.is_some()
-                && !self.ssd_spring.is_settled(ssd_target, 0.06, 0.35))
-            || (self.specs_anim - specs_t).abs() > 0.003
-            || (self.tasks_anim - tasks_t).abs() > 0.003
-            || (self.log_anim - log_t).abs() > 0.003
-            || (self.dev_anim - dev_t).abs() > 0.003
+                && !self.ssd_spring.is_settled(ssd_target, 0.15, 0.70))
+            || !self.cpu_temp_spring.is_settled(cpu_t_target, 0.15, 0.70)
+            || !self.ram_temp_spring.is_settled(ram_t_target, 0.15, 0.70)
+            || !self.gpu_temp_spring.is_settled(gpu_t_target, 0.15, 0.70)
+            || !self.ssd_temp_spring.is_settled(ssd_t_target, 0.15, 0.70)
+            || self.specs_tr.is_animating(self.specs_expanded)
+            || self.tasks_tr.is_animating(self.tasks_expanded)
+            || self.log_tr.is_animating(self.log_expanded)
+            || self.dev_tr.is_animating(self.dev_tools_open)
             || (self.dropdown_arrow_anim - dd_t).abs() > 0.003
-            || (self.dropdown_anim - dd_t).abs() > 0.003
-            || (self.options_anim - opt_t).abs() > 0.003
-            || (self.changelog_anim - chg_t).abs() > 0.003
-            || (self.confirm_anim - cnf_t).abs() > 0.003
+            || self.dropdown_tr.is_animating(self.profile_dropdown_open)
+            || self.flyout_tr.is_animating(self.active_flyout.is_some())
+            || self.options_tr.is_animating(self.options_open)
+            || self.changelog_tr.is_animating(self.changelog_open)
+            || self.confirm_tr.is_animating(self.confirm_pending.is_some())
+            || self.pawnio_tr.is_animating(self.pawnio_modal_open)
             || (self.state_tooltip_anim - st_tip_t).abs() > 0.004
             || (self.profile_tooltip_anim - pr_tip_t).abs() > 0.004
             || (self.page_scroll_y - self.page_scroll_target).abs() > 0.30
             || (self.log_scroll_y - self.log_scroll_target).abs() > 0.30
             || (self.changelog_scroll_y - self.changelog_scroll_target).abs() > 0.30
+            || (self.flyout_scroll_y - self.flyout_scroll_target).abs() > 0.30
     }
 
-    /// Avanza todas las animaciones (amortiguación crítica 240 Hz, colores, hover/press y paneles).
-    /// Devuelve `true` si cambió la geometría/scroll y conviene recalcular el layout.
     pub fn advance_animations(&mut self, dt: f32) -> bool {
         let dt_clamped = dt.clamp(0.0005, 0.05);
         let mut layout_dirty = false;
 
-        // 1. Progreso y brillo shimmer activo en primer plano
         ease_towards(
             &mut self.progress_display,
             self.progress_target,
@@ -678,7 +1223,7 @@ impl AppState {
             11.0,
             0.04,
         );
-        if self.is_running() && !self.background_mode {
+        if (self.is_running() && !self.background_mode) || self.pawnio_install_busy {
             self.shimmer_phase += dt_clamped * 0.74;
             if self.shimmer_phase > 1.45 {
                 self.shimmer_phase = -0.45;
@@ -686,22 +1231,48 @@ impl AppState {
             self.status_pulse = (self.status_pulse + dt_clamped * 3.4) % std::f32::consts::TAU;
         }
 
-        // 2. Barras de rendimiento amortiguadas críticamente a hasta 240 Hz (omega=13 rad/s)
-        self.cpu_spring
-            .step(self.telemetry.cpu_pct, dt_clamped, 13.0, 0.06, 0.35);
-        self.ram_spring
-            .step(self.telemetry.ram_pct, dt_clamped, 12.0, 0.06, 0.35);
-        let disk_target = self.telemetry.disk_active_pct.unwrap_or(0.0);
-        self.disk_spring
-            .step(disk_target, dt_clamped, 13.5, 0.06, 0.35);
-        self.gpu_spring
-            .step(self.telemetry.gpu_usage_pct, dt_clamped, 13.0, 0.06, 0.35);
+        // Barras de uso y barras térmicas amortiguadas críticamente con asentamiento rápido en reposo
+        self.cpu_spring.step(
+            self.telemetry.cpu_pct.unwrap_or(0.0),
+            dt_clamped,
+            13.0,
+            0.15,
+            0.70,
+        );
+        self.ram_spring.step(
+            self.telemetry.ram_pct.unwrap_or(0.0),
+            dt_clamped,
+            12.0,
+            0.15,
+            0.70,
+        );
+        self.disk_spring.step(
+            self.telemetry.disk_active_pct.unwrap_or(0.0),
+            dt_clamped,
+            13.5,
+            0.15,
+            0.70,
+        );
+        self.gpu_spring.step(
+            self.telemetry.gpu_usage_pct.unwrap_or(0.0),
+            dt_clamped,
+            13.0,
+            0.15,
+            0.70,
+        );
         if let Some(target_u8) = self.telemetry.ssd_health_pct {
             self.ssd_spring
-                .step(f32::from(target_u8), dt_clamped, 14.0, 0.06, 0.35);
+                .step(f32::from(target_u8), dt_clamped, 14.0, 0.15, 0.70);
         }
+        let cpu_tt = self.cpu_temp_target_100();
+        let ram_tt = self.ram_temp_target_100();
+        let gpu_tt = self.gpu_temp_target_100();
+        let ssd_tt = self.ssd_temp_target_100();
+        self.cpu_temp_spring.step(cpu_tt, dt_clamped, 11.0, 0.15, 0.70);
+        self.ram_temp_spring.step(ram_tt, dt_clamped, 11.0, 0.15, 0.70);
+        self.gpu_temp_spring.step(gpu_tt, dt_clamped, 11.0, 0.15, 0.70);
+        self.ssd_temp_spring.step(ssd_tt, dt_clamped, 11.0, 0.15, 0.70);
 
-        // 3. Transiciones suaves de color en barra inferior, barra de progreso y semáforo
         let (sb_bg, sb_bd, sb_fg) = target_status_colors(&self.palette, self.run_state);
         ease_color(&mut self.status_bg_color, sb_bg, dt_clamped, 12.0);
         ease_color(&mut self.status_bd_color, sb_bd, dt_clamped, 12.0);
@@ -713,7 +1284,6 @@ impl AppState {
         ease_color(&mut self.pill_fg_color, p_fg, dt_clamped, 12.0);
         ease_color(&mut self.pill_bd_color, p_bd, dt_clamped, 12.0);
 
-        // 4. Halos giratorios independientes estilo Windows 11 (con ciclo completo mínimo garantizado)
         if self.refresh_min_spin > 0.0 {
             self.refresh_min_spin = (self.refresh_min_spin - dt_clamped).max(0.0);
         }
@@ -729,7 +1299,6 @@ impl AppState {
                 (self.ssd_spin_phase + dt_clamped * 5.6) % std::f32::consts::TAU;
         }
 
-        // 5. Transiciones táctiles de hover, press y checkboxes (240 Hz)
         if let Some(h) = self.hover_hit {
             self.hover_anim.entry(h).or_insert(0.0);
         }
@@ -755,15 +1324,7 @@ impl AppState {
             ease_towards(&mut self.task_check_anim[i], target, dt_clamped, 22.0, 0.008);
         }
 
-        // 6. Despliegue suave de paneles, desplegable de perfil, modales y tooltips
-        let specs_t = if self.specs_expanded { 1.0 } else { 0.0 };
-        let tasks_t = if self.tasks_expanded { 1.0 } else { 0.0 };
-        let log_t = if self.log_expanded { 1.0 } else { 0.0 };
-        let dev_t = if self.dev_tools_open { 1.0 } else { 0.0 };
         let dd_t = if self.profile_dropdown_open { 1.0 } else { 0.0 };
-        let opt_t = if self.options_open { 1.0 } else { 0.0 };
-        let chg_t = if self.changelog_open { 1.0 } else { 0.0 };
-        let cnf_t = if self.confirm_pending.is_some() { 1.0 } else { 0.0 };
         let st_tip_t = if self.want_state_tooltip() { 1.0 } else { 0.0 };
         let pr_tip_t = if let Some(prof) = self.want_profile_tooltip() {
             self.tooltip_profile_preview = prof;
@@ -772,39 +1333,94 @@ impl AppState {
             0.0
         };
 
-        if ease_towards(&mut self.specs_anim, specs_t, dt_clamped, 14.0, 0.003) {
+        // Submenús desplegables en línea con Fluent 2 Motion (220 ms Decelerate / 145 ms Accelerate)
+        if self.specs_tr.step(
+            self.specs_expanded,
+            dt_clamped,
+            FLUENT_EXPAND_OPEN_SEC,
+            FLUENT_EXPAND_CLOSE_SEC,
+        ) {
             layout_dirty = true;
         }
-        if ease_towards(&mut self.tasks_anim, tasks_t, dt_clamped, 14.0, 0.003) {
+        if self.tasks_tr.step(
+            self.tasks_expanded,
+            dt_clamped,
+            FLUENT_EXPAND_OPEN_SEC,
+            FLUENT_EXPAND_CLOSE_SEC,
+        ) {
             layout_dirty = true;
         }
-        if ease_towards(&mut self.log_anim, log_t, dt_clamped, 14.0, 0.003) {
+        if self.log_tr.step(
+            self.log_expanded,
+            dt_clamped,
+            FLUENT_EXPAND_OPEN_SEC,
+            FLUENT_EXPAND_CLOSE_SEC,
+        ) {
             layout_dirty = true;
         }
-        if ease_towards(&mut self.dev_anim, dev_t, dt_clamped, 14.0, 0.003) {
+        if self.dev_tr.step(
+            self.dev_tools_open,
+            dt_clamped,
+            FLUENT_EXPAND_OPEN_SEC,
+            FLUENT_EXPAND_CLOSE_SEC,
+        ) {
             layout_dirty = true;
         }
-        ease_towards(&mut self.dropdown_arrow_anim, dd_t, dt_clamped, 18.0, 0.003);
-        ease_towards(&mut self.dropdown_anim, dd_t, dt_clamped, 21.0, 0.003);
-        ease_towards(&mut self.options_anim, opt_t, dt_clamped, 19.0, 0.003);
-        ease_towards(&mut self.changelog_anim, chg_t, dt_clamped, 19.0, 0.003);
-        ease_towards(&mut self.confirm_anim, cnf_t, dt_clamped, 21.0, 0.003);
+        ease_towards(&mut self.dropdown_arrow_anim, dd_t, dt_clamped, 14.0, 0.003);
+
+        // Transiciones Fluent 2 Popup / Flyout suaves y asimétricas
+        self.dropdown_tr.step(
+            self.profile_dropdown_open,
+            dt_clamped,
+            FLYOUT_OPEN_DUR_SEC,
+            FLYOUT_CLOSE_DUR_SEC,
+        );
+        self.flyout_tr.step(
+            self.active_flyout.is_some(),
+            dt_clamped,
+            FLYOUT_OPEN_DUR_SEC,
+            FLYOUT_CLOSE_DUR_SEC,
+        );
+        self.options_tr.step(
+            self.options_open,
+            dt_clamped,
+            POPUP_MODAL_OPEN_DUR_SEC,
+            POPUP_MODAL_CLOSE_DUR_SEC,
+        );
+        self.changelog_tr.step(
+            self.changelog_open,
+            dt_clamped,
+            POPUP_MODAL_OPEN_DUR_SEC,
+            POPUP_MODAL_CLOSE_DUR_SEC,
+        );
+        self.confirm_tr.step(
+            self.confirm_pending.is_some(),
+            dt_clamped,
+            POPUP_MODAL_OPEN_DUR_SEC,
+            POPUP_MODAL_CLOSE_DUR_SEC,
+        );
+        self.pawnio_tr.step(
+            self.pawnio_modal_open,
+            dt_clamped,
+            POPUP_MODAL_OPEN_DUR_SEC,
+            POPUP_MODAL_CLOSE_DUR_SEC,
+        );
+
         ease_towards(
             &mut self.state_tooltip_anim,
             st_tip_t,
             dt_clamped,
-            22.0,
+            14.0,
             0.004,
         );
         ease_towards(
             &mut self.profile_tooltip_anim,
             pr_tip_t,
             dt_clamped,
-            22.0,
+            14.0,
             0.004,
         );
 
-        // 7. Scroll cinético suave (página principal, registro de actividad y novedades)
         if ease_towards(
             &mut self.page_scroll_y,
             self.page_scroll_target,
@@ -828,6 +1444,15 @@ impl AppState {
             self.changelog_scroll_target,
             dt_clamped,
             20.0,
+            0.30,
+        ) {
+            layout_dirty = true;
+        }
+        if ease_towards(
+            &mut self.flyout_scroll_y,
+            self.flyout_scroll_target,
+            dt_clamped,
+            22.0,
             0.30,
         ) {
             layout_dirty = true;
@@ -862,9 +1487,8 @@ fn target_pill_colors(
 ) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
     match health {
         SystemHealthState::Optimo => (pal.green_pill_bg, pal.green_soft, pal.green),
-        SystemHealthState::Advertencia | SystemHealthState::NoOptimo => {
-            (pal.amber_pill_bg, pal.amber_soft, pal.amber)
-        }
+        SystemHealthState::Advertencia => (pal.amber_pill_bg, pal.amber_soft, pal.amber),
+        SystemHealthState::NoOptimo => (pal.orange_pill_bg, pal.orange_soft, pal.orange),
         SystemHealthState::Critico => (pal.red_pill_bg, pal.red_soft, pal.red),
     }
 }
@@ -932,6 +1556,65 @@ mod tests {
     }
 
     #[test]
+    fn flyout_transition_opens_and_closes_asymmetrically_at_240hz_and_settles() {
+        let mut tr = FlyoutTransition::default();
+        let dt = 1.0 / 240.0;
+        let mut open_frames = 0;
+        while tr.is_animating(true) && open_frames < 200 {
+            tr.step(true, dt, FLYOUT_OPEN_DUR_SEC, FLYOUT_CLOSE_DUR_SEC);
+            open_frames += 1;
+        }
+        assert!((tr.progress - 1.0).abs() < 0.001);
+        assert!(!tr.is_animating(true));
+
+        let mut close_frames = 0;
+        while tr.is_animating(false) && close_frames < 200 {
+            tr.step(false, dt, FLYOUT_OPEN_DUR_SEC, FLYOUT_CLOSE_DUR_SEC);
+            close_frames += 1;
+        }
+        assert_eq!(tr.progress, 0.0);
+        assert!(!tr.is_animating(false));
+        assert!(
+            close_frames < open_frames,
+            "Close ({close_frames}) must be faster than open ({open_frames})"
+        );
+        // Verificar curva Fluent 2 Decelerate suave: respuesta ágil y frenado gradual
+        let mid_open = cubic_bezier_y(0.35, 0.16, 0.88, 0.24, 1.0);
+        assert!(mid_open > 0.65, "Fluent 2 Decelerate should reach >65% at t=0.35, got {mid_open}");
+
+        // Verificar transición más pausada y asimétrica para menús popup/modal (Opciones, etc.)
+        let mut opt_tr = FlyoutTransition::default();
+        let mut opt_open = 0;
+        while opt_tr.is_animating(true) && opt_open < 240 {
+            opt_tr.step(true, dt, POPUP_MODAL_OPEN_DUR_SEC, POPUP_MODAL_CLOSE_DUR_SEC);
+            opt_open += 1;
+        }
+        let mut opt_close = 0;
+        while opt_tr.is_animating(false) && opt_close < 240 {
+            opt_tr.step(false, dt, POPUP_MODAL_OPEN_DUR_SEC, POPUP_MODAL_CLOSE_DUR_SEC);
+            opt_close += 1;
+        }
+        assert!(opt_open > open_frames && opt_close < opt_open);
+    }
+
+    #[test]
+    fn thermal_normalization_maps_normal_medium_high_bands_smoothly() {
+        assert_eq!(normalize_component_temp_01(None, 25.0, 68.0, 85.0, 98.0), 0.0);
+        // Normal (blanco): <= 0.46
+        let cool_cpu = normalize_component_temp_01(Some(42), 25.0, 68.0, 85.0, 98.0);
+        assert!(cool_cpu > 0.10 && cool_cpu < 0.46, "cool_cpu={cool_cpu}");
+        // Media (blanco -> amarillo): 0.46..=0.74
+        let warm_cpu = normalize_component_temp_01(Some(74), 25.0, 68.0, 85.0, 98.0);
+        assert!(warm_cpu > 0.46 && warm_cpu < 0.74, "warm_cpu={warm_cpu}");
+        // Alta (amarillo -> rojo): 0.74..=1.00
+        let hot_cpu = normalize_component_temp_01(Some(92), 25.0, 68.0, 85.0, 98.0);
+        assert!(hot_cpu > 0.74 && hot_cpu <= 1.0, "hot_cpu={hot_cpu}");
+        // RAM 33°C -> zona normal blanca
+        let cool_ram = normalize_component_temp_01(Some(33), 20.0, 45.0, 55.0, 68.0);
+        assert!(cool_ram > 0.10 && cool_ram < 0.46, "cool_ram={cool_ram}");
+    }
+
+    #[test]
     fn critically_damped_spring_converges_smoothly_at_240hz_without_overshoot_and_snaps_zero() {
         let mut s = SpringValue::new(0.0);
         let dt = 1.0 / 240.0;
@@ -944,7 +1627,6 @@ mod tests {
         assert!(max_seen <= 65.01, "Must not overshoot target, saw {max_seen}");
         assert!(s.is_settled(65.0, 0.06, 0.35));
 
-        // Regreso a 0 % debe converger exactamente a 0.0 (barra vacía/oscura)
         for _ in 0..480 {
             s.step(0.0, dt, 13.0, 0.06, 0.35);
         }
