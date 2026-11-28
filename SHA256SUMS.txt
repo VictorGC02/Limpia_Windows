@@ -1,0 +1,2 @@
+da05970d5c4431cfadb782cb071e5dddaadfdc4e723ec301224c540f333901ca  dist/LimpiaWindows-v1.1.3-win64/LimpiaWindows.exe
+9e3f7325106f649166f69016a5dadd33bc3094c6441389039a39d78865818a33  LimpiaWindows-v1.1.3-win64.zip

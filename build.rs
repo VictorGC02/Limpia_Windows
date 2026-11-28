@@ -1,32 +1,7 @@
 use std::path::Path;
 
-fn prune_previous_changelogs() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    if pkg_ver.is_empty() {
-        return;
-    }
-    let current_name = format!("Changelog-{pkg_ver}.json");
-    let src_dir = Path::new("src");
-    if let Ok(entries) = std::fs::read_dir(src_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let is_changelog = name.starts_with("Changelog-")
-                && (name.ends_with(".json") || name.ends_with(".xml"));
-            if is_changelog && name != current_name {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
-}
-
 fn main() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.1".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.3".to_string());
     let ver_quad = format!("{pkg_ver}.0");
 
     println!("cargo:rerun-if-changed=assets/limpia-windows_icon.ico");
@@ -34,8 +9,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=PROFILE");
-
-    prune_previous_changelogs();
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
