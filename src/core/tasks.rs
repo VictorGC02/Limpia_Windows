@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,10 +9,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+    SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
@@ -23,9 +31,12 @@ use windows::Win32::UI::Shell::{
     SHERB_NOSOUND, SHQUERYRBINFO,
 };
 
+use crate::core::adaptive::{
+    run_preflight, AdaptiveExecutionPlan, AdaptiveLiveContext, AdaptiveTaskTelemetry,
+};
 use crate::core::cleaner::{
-    clean_directories_parallel_with_progress, clean_matching_files_parallel,
-    default_personal_scan_roots, scan_personal_files_parallel,
+    clean_directories_parallel_with_options, clean_matching_files_parallel,
+    default_personal_scan_roots, scan_personal_files_parallel_with_threads, CleanExecOptions,
 };
 use crate::core::safety::SafeWhitelist;
 use crate::eta::{format_eta_vs_actual_line, MIN_STAGE_SEC};
@@ -42,18 +53,76 @@ use crate::i18n::{
 };
 use crate::metrics::{
     current_time_hms, current_timestamp_compact, current_timestamp_display, current_timestamp_iso,
-    deduplicate_and_rotate_reg_backup, AppPaths, OperationalWarnCode, OperationalWarningRecord,
-    PersistedCorruptFile, RegBackupOutcome, MAX_PERSISTED_CORRUPT_PATHS, MAX_REG_BACKUPS_KEEP,
+    deduplicate_and_rotate_reg_backup, prune_old_report_logs, AppPaths, OperationalWarnCode,
+    OperationalWarningRecord, PersistedCorruptFile, RegBackupOutcome, SystemMetrics,
+    MAX_PERSISTED_CORRUPT_PATHS, MAX_REG_BACKUPS_KEEP, MAX_REPORT_LOGS_KEEP,
 };
 use crate::APP_VERSION;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Perfiles progresivos de limpieza para Windows 11 (v1.0.0):
-/// - `Basico`: estrictamente ligero y riesgo cero (solo T01 temporales de usuario + T02 cachés ligeras).
-/// - `Estandar`: mantenimiento habitual completo y seguro (T01..T06 + T08: incluye temporales de sistema,
-///   cachés seguras Windows, Papelera/DNS, caché Windows Update, TRIM/SMART y comprobación NTFS/Firewall).
-/// - `Profundo`: mantenimiento integral (T01..T12: añade respaldo Registro, DISM, WinSxS, SFC/WMI y escáner personal).
+struct ServiceHandleGuard(SC_HANDLE);
+impl Drop for ServiceHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+fn reg_key_exists(subkey: PCWSTR) -> bool {
+    let mut hkey = HKEY::default();
+    let ok = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &mut hkey).is_ok() };
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    ok
+}
+
+/// Guardia anti-conflicto con Windows Update activo (Fase 2):
+/// comprueba sin añadir features pesadas si `TrustedInstaller` está activo, si CBS reporta
+/// `RebootInProgress`/`PackagesPending` o si hay reinicio real pendiente de Windows Update/CBS.
+pub fn check_windows_update_conflict(real_reboot_pending: bool) -> Option<&'static str> {
+    if real_reboot_pending {
+        return Some("pending Windows Update/CBS reboot");
+    }
+    if reg_key_exists(w!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootInProgress"
+    )) {
+        return Some("CBS RebootInProgress");
+    }
+    if reg_key_exists(w!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\PackagesPending"
+    )) {
+        return Some("CBS PackagesPending");
+    }
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok();
+    if let Some(scm_h) = scm {
+        let _scm_guard = ServiceHandleGuard(scm_h);
+        if let Ok(svc_h) =
+            unsafe { OpenServiceW(scm_h, w!("TrustedInstaller"), SERVICE_QUERY_STATUS) }
+        {
+            let _svc_guard = ServiceHandleGuard(svc_h);
+            let mut st = SERVICE_STATUS::default();
+            if unsafe { QueryServiceStatus(svc_h, &mut st) }.is_ok()
+                && (st.dwCurrentState == SERVICE_RUNNING
+                    || st.dwCurrentState == SERVICE_START_PENDING)
+            {
+                return Some("TrustedInstaller active");
+            }
+        }
+    }
+    None
+}
+
+/// Perfiles progresivos seguros para Windows 11 (v1.3.0 — catálogo de 10 tareas T01..T10):
+/// - `Basico`: estrictamente ligero y riesgo cero (`T01` temporales de usuario + `T02` cachés ligeras).
+/// - `Estandar`: mantenimiento habitual completo y seguro (`T01..T05` + `T07`: sin tocar Windows Update).
+/// - `Profundo`: diagnóstico e integridad no destructiva (`T01..T10`: respaldo Registro, DISM/SFC solo lectura, WMI y escáner personal v2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     Basico,
@@ -62,35 +131,31 @@ pub enum Profile {
 }
 
 impl Profile {
-    pub fn default_tasks(self) -> [bool; 12] {
+    pub fn default_tasks(self) -> [bool; 10] {
         match self {
-            Profile::Basico => [
-                true, true, false, false, false, false, false, false, false, false, false, false,
-            ],
-            Profile::Estandar => [
-                true, true, true, true, true, true, false, true, false, false, false, false,
-            ],
-            Profile::Profundo => [true; 12],
+            Profile::Basico => [true, true, false, false, false, false, false, false, false, false],
+            Profile::Estandar => [true, true, true, true, true, false, true, false, false, false],
+            Profile::Profundo => [true; 10],
         }
     }
 }
 
-pub const TASK_KEYS: [&str; 12] = [
-    "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11", "T12",
+pub const TASK_KEYS: [&str; 10] = [
+    "T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10",
 ];
 
-/// Determina automáticamente si la configuración seleccionada incluye acciones profundas o de riesgo
-/// (perfil Profundo o tareas avanzadas de sistema: T09 DISM, T10 WinSxS, T11 SFC/WMI/Winsock).
+/// Determina automáticamente si la configuración seleccionada incluye acciones profundas o de diagnóstico
+/// avanzado (perfil Profundo o tareas T08 DISM, T09 SFC/WMI, T10 escáner personal).
 /// En modo simulación nunca exige confirmación.
 pub fn requires_risk_confirmation(
     profile: Profile,
-    tasks: &[bool; 12],
+    tasks: &[bool; 10],
     simulation_mode: bool,
 ) -> bool {
     if simulation_mode {
         return false;
     }
-    profile == Profile::Profundo || tasks[8] || tasks[9] || tasks[10]
+    profile == Profile::Profundo || tasks[7] || tasks[8] || tasks[9]
 }
 
 /// Ajusta la clase de prioridad del proceso actual para modo segundo plano (`BELOW_NORMAL`)
@@ -155,9 +220,8 @@ pub enum LogLevel {
 pub enum JobKind {
     Maintenance {
         profile: Profile,
-        tasks: [bool; 12],
+        tasks: [bool; 10],
     },
-    GeneralOpt,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +235,8 @@ pub struct JobConfig {
     pub integrity_exclude_dirs: Vec<String>,
     pub lang: Language,
     pub paths: AppPaths,
+    pub adaptive_live: AdaptiveLiveContext,
+    pub metrics_snapshot: Box<SystemMetrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +254,8 @@ pub struct RunMetricsUpdate {
     pub firewall_service_ok: Option<bool>,
     pub corrupt_files_count: i32,
     pub corrupt_file_paths: Vec<PersistedCorruptFile>,
-    pub ran_t11_counters: bool,
+    pub adaptive_plan: Box<AdaptiveExecutionPlan>,
+    pub adaptive_task_telemetry: Vec<AdaptiveTaskTelemetry>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +500,231 @@ fn parse_live_percent(line: &str) -> Option<f64> {
     }
 }
 
+/// Decodifica una línea/fragmento emitido por herramientas nativas de consola Windows (`sfc.exe` UTF-16 LE,
+/// `dism.exe`/`winmgmt.exe`/`fsutil.exe` OEM CP850 o UTF-8) sin abortar jamás ante caracteres acentuados.
+pub(crate) fn decode_windows_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+    let has_bom = slice.len() != bytes.len();
+    let looks_utf16le = has_bom || looks_like_utf16le_stream(slice);
+    if looks_utf16le {
+        let units: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&units).replace('\0', "");
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.replace('\0', "");
+    }
+    // Fallback determinista OEM CP850 (consola Windows español/occidental) -> UTF-8 limpio
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == 0 {
+            continue;
+        }
+        let ch = match b {
+            0x00..=0x7F => b as char,
+            0x81 => 'ü',
+            0x82 => 'é',
+            0x84 => 'ä',
+            0x87 => 'ç',
+            0x8A => 'è',
+            0x90 => 'É',
+            0x94 => 'ö',
+            0x9A => 'Ü',
+            0xA0 => 'á',
+            0xA1 => 'í',
+            0xA2 => 'ó',
+            0xA3 => 'ú',
+            0xA4 => 'ñ',
+            0xA5 => 'Ñ',
+            0xA6 => 'ª',
+            0xA7 => 'º',
+            0xA8 => '¿',
+            0xAD => '¡',
+            0xB5 => 'Á',
+            0xD6 => 'Í',
+            0xE0 => 'Ó',
+            0xE9 => 'Ú',
+            _ => char::from(b),
+        };
+        out.push(ch);
+    }
+    out
+}
+
+fn looks_like_utf16le_stream(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let sample_len = (bytes.len().min(64)) & !1;
+    let pairs = sample_len / 2;
+    if pairs == 0 {
+        return false;
+    }
+    let mut odd_zero = 0usize;
+    let mut even_nonzero = 0usize;
+    for chunk in bytes[..sample_len].as_chunks::<2>().0 {
+        if chunk[1] == 0 {
+            odd_zero += 1;
+        }
+        if chunk[0] != 0 {
+            even_nonzero += 1;
+        }
+    }
+    odd_zero * 2 >= pairs && even_nonzero > 0
+}
+
+/// Lee un pipe de consola de Windows dividiendo por `\r` y `\n` (soportando UTF-16 LE y OEM CP850/UTF-8)
+/// para emitir en vivo los porcentajes de `DISM` / `SFC` sin interrumpirse ante acentos españoles.
+pub(crate) fn read_console_chunks<R: Read>(mut reader: R, mut on_chunk: impl FnMut(String)) {
+    let mut raw_buf = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::with_capacity(1024);
+    let mut is_utf16le: Option<bool> = None;
+
+    let emit_line = |slice: &[u8], utf16: bool, cb: &mut dyn FnMut(String)| {
+        let decoded = if utf16 {
+            let units: Vec<u16> = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            String::from_utf16_lossy(&units).replace('\0', "")
+        } else {
+            decode_windows_console_bytes(slice)
+        };
+        let clean = decoded.trim();
+        if !clean.is_empty() {
+            cb(clean.to_string());
+        }
+    };
+
+    loop {
+        match reader.read(&mut raw_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&raw_buf[..n]);
+                if is_utf16le.is_none() && pending.len() >= 2 {
+                    if pending.starts_with(&[0xFF, 0xFE]) {
+                        pending.drain(0..2);
+                        is_utf16le = Some(true);
+                    } else if pending.len() >= 4 {
+                        is_utf16le = Some(looks_like_utf16le_stream(&pending));
+                    }
+                }
+                let utf16 = is_utf16le.unwrap_or(false);
+                if utf16 {
+                    let mut start = 0usize;
+                    let mut i = 0usize;
+                    while i + 1 < pending.len() {
+                        if (pending[i] == b'\r' || pending[i] == b'\n') && pending[i + 1] == 0 {
+                            emit_line(&pending[start..i], true, &mut on_chunk);
+                            i += 2;
+                            start = i;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    if start > 0 {
+                        pending.drain(0..start);
+                    }
+                } else {
+                    let mut start = 0usize;
+                    for (idx, &b) in pending.iter().enumerate() {
+                        if b == b'\r' || b == b'\n' {
+                            emit_line(&pending[start..idx], false, &mut on_chunk);
+                            start = idx + 1;
+                        }
+                    }
+                    if start > 0 {
+                        pending.drain(0..start);
+                    }
+                }
+                if pending.len() > 65_536 {
+                    let keep = if utf16 {
+                        pending.len() & !1
+                    } else {
+                        pending.len()
+                    };
+                    emit_line(&pending[..keep], utf16, &mut on_chunk);
+                    pending.drain(0..keep);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !pending.is_empty() {
+        let utf16 = is_utf16le.unwrap_or_else(|| looks_like_utf16le_stream(&pending));
+        emit_line(&pending, utf16, &mut on_chunk);
+    }
+}
+
+/// Evalúa la salida de `DISM /ScanHealth` sin falsos positivos sobre frases negativas sanas en ES/EN.
+pub(crate) fn dism_output_reports_corruption(output: &str) -> bool {
+    let low = output.to_lowercase();
+    let healthy_phrases = [
+        "no component store corruption",
+        "no se detectaron daños en el almacén",
+        "no se detectaron danos en el almacen",
+        "no se detectó ningún daño",
+        "no se detecto ningun dano",
+        "no se detectó daño",
+        "no se detecto dano",
+        "store is healthy",
+        "almacén de componentes está en buen estado",
+        "almacen de componentes esta en buen estado",
+    ];
+    if healthy_phrases.iter().any(|p| low.contains(p)) {
+        return false;
+    }
+    let corrupt_phrases = [
+        "component store is repairable",
+        "store is repairable",
+        "is repairable",
+        "es reparable",
+        "se puede reparar",
+        "component store is corrupted",
+        "store is corrupted",
+        "almacén de componentes está dañado",
+        "almacen de componentes esta danado",
+        "daños en el almacén de componentes",
+        "danos en el almacen de componentes",
+        "corruption detected",
+    ];
+    corrupt_phrases.iter().any(|p| low.contains(p))
+}
+
+/// Evalúa la salida de `sfc /verifyonly` sin falsos positivos sobre frases negativas sanas en ES/EN.
+pub(crate) fn sfc_output_reports_violations(output: &str) -> bool {
+    let low = output.to_lowercase();
+    let healthy_phrases = [
+        "did not find any integrity violations",
+        "no encontró ninguna infracción de integridad",
+        "no encontro ninguna infraccion de integridad",
+        "no encontró infracciones de integridad",
+        "no encontro infracciones de integridad",
+    ];
+    if healthy_phrases.iter().any(|p| low.contains(p)) {
+        return false;
+    }
+    let violation_phrases = [
+        "found integrity violations",
+        "encontró infracciones de integridad",
+        "encontro infracciones de integridad",
+        "found corrupt files",
+        "encontró archivos dañados",
+        "encontro archivos danados",
+    ];
+    violation_phrases.iter().any(|p| low.contains(p))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_child_tool(
     exe: &Path,
@@ -476,12 +768,7 @@ fn run_child_tool(
         let tx_clone = tx.clone();
         let tname = tool_name.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                let clean = line.replace('\0', "").trim().to_string();
-                if clean.is_empty() {
-                    continue;
-                }
+            read_console_chunks(out, |clean| {
                 if stream_pct {
                     if let Some(pct) = parse_live_percent(&clean) {
                         let _ = tx_clone.send(WorkerEvent::StageSubProgress {
@@ -497,26 +784,21 @@ fn run_child_tool(
                         guard.push('\n');
                     }
                 }
-            }
+            });
         })
     });
 
     let stderr_handle = child.stderr.take().map(|err| {
         let buf_ref = Arc::clone(&collected);
         std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                let clean = line.replace('\0', "").trim().to_string();
-                if clean.is_empty() {
-                    continue;
-                }
+            read_console_chunks(err, |clean| {
                 if let Ok(mut guard) = buf_ref.lock() {
                     if guard.len() < 16_384 {
                         guard.push_str(&clean);
                         guard.push('\n');
                     }
                 }
-            }
+            });
         })
     });
 
@@ -579,27 +861,6 @@ fn run_child_tool(
     }
 }
 
-fn sc_service_action(
-    action: &str,
-    service: &str,
-    tx: &Sender<WorkerEvent>,
-    cancel: &AtomicBool,
-    background_mode: &AtomicBool,
-    lang: Language,
-) {
-    let sc = sys_tool("sc.exe");
-    let _ = run_child_tool(
-        &sc,
-        &[action, service],
-        20,
-        false,
-        tx,
-        cancel,
-        background_mode,
-        lang,
-    );
-}
-
 fn save_journal_entries(path: &Path, new_entries: &[JournalEntry]) {
     if new_entries.is_empty() {
         return;
@@ -630,16 +891,16 @@ fn save_journal_entries(path: &Path, new_entries: &[JournalEntry]) {
 
 /// Punto de entrada del hilo de trabajo en segundo plano.
 /// Devuelve la etiqueta honesta del perfil ejecutado (`Básico`/`Estándar`/`Profundo` si coincide
-/// exactamente con el perfil completo, o `Personalizado (N/12)` / `Custom (N/12)` si es un subconjunto).
+/// exactamente con el perfil completo, o `Personalizado (N/10)` / `Custom (N/10)` si es un subconjunto).
 pub fn resolve_maintenance_profile_label(
     lang: Language,
     profile: Profile,
-    tasks: &[bool; 12],
+    tasks: &[bool; 10],
 ) -> (String, bool, usize) {
     let selected = tasks.iter().filter(|&&b| b).count();
     let is_custom = *tasks != profile.default_tasks();
     let label = if is_custom {
-        fmt_custom_profile_label(lang, selected, 12)
+        fmt_custom_profile_label(lang, selected, 10)
     } else {
         profile_short(lang, profile).to_string()
     };
@@ -658,13 +919,6 @@ pub fn execute_job(
     let profile_name = match &cfg.kind {
         JobKind::Maintenance { profile, tasks } => {
             resolve_maintenance_profile_label(cfg.lang, *profile, tasks).0
-        }
-        JobKind::GeneralOpt => {
-            if cfg.lang == Language::En {
-                "GeneralOptimization".to_string()
-            } else {
-                "OptimizacionGeneral".to_string()
-            }
         }
     };
 
@@ -690,7 +944,6 @@ pub fn execute_job(
 
     let outcome = match cfg.kind {
         JobKind::Maintenance { profile, tasks } => run_maintenance(&mut ctx, profile, tasks),
-        JobKind::GeneralOpt => run_general_optimization(&mut ctx),
     };
 
     let _ = tx.send(WorkerEvent::Finished(Box::new(outcome)));
@@ -709,11 +962,29 @@ fn cancelled_outcome(ctx: &mut RunContext<'_>) -> RunOutcome {
     }
 }
 
-fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]) -> RunOutcome {
+fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 10]) -> RunOutcome {
     let en = ctx.en();
     let (resolved_label, is_custom, total_steps) =
         resolve_maintenance_profile_label(ctx.cfg.lang, profile, &tasks);
     let mut step_cursor: usize = 0;
+
+    // Pre-flight silencioso (< 15 ms) del motor ligero de IA + guardia Windows Update activo
+    let real_reboot_pending = !ctx
+        .cfg
+        .metrics_snapshot
+        .reboot_diagnostics
+        .real_pending_reboot_reasons
+        .is_empty();
+    let wu_conflict = check_windows_update_conflict(real_reboot_pending);
+    let mut live_ctx = ctx.cfg.adaptive_live.clone();
+    live_ctx.wu_active_conflict = wu_conflict.is_some();
+    let adaptive_plan = run_preflight(&ctx.cfg.paths.logs_dir, &ctx.cfg.metrics_snapshot, &live_ctx);
+    let clean_opts = CleanExecOptions {
+        max_threads_override: Some(adaptive_plan.recommended_threads),
+        skip_readonly_retry_subpaths: &adaptive_plan.fast_skip_subpaths,
+        prioritize_subpaths: adaptive_plan.prioritize_subpaths,
+    };
+    let mut adaptive_task_telemetry: Vec<AdaptiveTaskTelemetry> = Vec::with_capacity(10);
 
     if is_custom {
         ctx.log(
@@ -774,7 +1045,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 display: String::new(),
             });
         };
-        let stats = clean_directories_parallel_with_progress(
+        let stats = clean_directories_parallel_with_options(
             &wl,
             12,
             ctx.cfg.simulation_mode,
@@ -782,6 +1053,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             ctx.cancel,
             ctx.background_mode,
             Some(&cb),
+            &clean_opts,
         );
         if stats.cancelled {
             return cancelled_outcome(ctx);
@@ -793,7 +1065,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 LogMessage::T01Sim {
                     files: stats.affected_files,
                     mb,
-                    skipped: stats.skipped_protected_or_recent,
+                    recent: stats.skipped_recent,
+                    protected: stats.skipped_protected,
                 },
             );
             ctx.add_result(
@@ -809,7 +1082,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     files: stats.affected_files,
                     dirs: stats.affected_dirs,
                     mb,
-                    skipped: stats.skipped_protected_or_recent,
+                    locked: stats.skipped_locked,
+                    recent: stats.skipped_recent,
+                    protected: stats.skipped_protected,
                 },
             );
             ctx.add_result(
@@ -819,6 +1094,15 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 "No (>12h)",
             );
         }
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T01".to_string(),
+            sec,
+            files: stats.affected_files,
+            mb,
+            locked: stats.skipped_locked,
+            prot: stats.skipped_non_locked(),
+        });
         ctx.complete_stage(StageId::T01, st);
     }
     if ctx.is_cancelled() {
@@ -843,7 +1127,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         let mut total_files = 0usize;
         let mut total_dirs = 0usize;
         let mut total_bytes = 0u64;
-        let mut total_skipped = 0usize;
+        let mut total_recent = 0usize;
+        let mut total_protected = 0usize;
         let mut total_locked = 0usize;
 
         if let Ok(la) = std::env::var("LOCALAPPDATA") {
@@ -863,6 +1148,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             total_files += s_thumb.affected_files;
             total_bytes += s_thumb.bytes_total;
             total_locked += s_thumb.skipped_locked;
+            total_protected += s_thumb.skipped_protected;
         }
 
         let dir_roots: Vec<PathBuf> = user_cache_wl
@@ -884,7 +1170,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 display: String::new(),
             });
         };
-        let s_dirs = clean_directories_parallel_with_progress(
+        let s_dirs = clean_directories_parallel_with_options(
             &dir_wl,
             24,
             ctx.cfg.simulation_mode,
@@ -892,6 +1178,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             ctx.cancel,
             ctx.background_mode,
             Some(&cb),
+            &clean_opts,
         );
         if s_dirs.cancelled {
             return cancelled_outcome(ctx);
@@ -899,7 +1186,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         total_files += s_dirs.affected_files;
         total_dirs += s_dirs.affected_dirs;
         total_bytes += s_dirs.bytes_total;
-        total_skipped += s_dirs.skipped_protected_or_recent;
+        total_recent += s_dirs.skipped_recent;
+        total_protected += s_dirs.skipped_protected;
         total_locked += s_dirs.skipped_locked;
 
         let mb = (total_bytes as f64) / 1_048_576.0;
@@ -909,7 +1197,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 LogMessage::T02Sim {
                     files: total_files,
                     mb,
-                    skipped: total_skipped,
+                    recent: total_recent,
+                    protected: total_protected,
                 },
             );
             ctx.add_result(
@@ -925,8 +1214,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     files: total_files,
                     dirs: total_dirs,
                     mb,
-                    skipped: total_skipped,
                     locked: total_locked,
+                    recent: total_recent,
+                    protected: total_protected,
                 },
             );
             ctx.add_result(
@@ -936,6 +1226,15 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 "Auto",
             );
         }
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T02".to_string(),
+            sec,
+            files: total_files,
+            mb,
+            locked: total_locked,
+            prot: total_recent + total_protected,
+        });
         ctx.complete_stage(StageId::T02, st);
     }
     if ctx.is_cancelled() {
@@ -943,7 +1242,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
     }
 
     // =========================================================================
-    // T03: Temporales de sistema (%WINDIR%\Temp) y cachés seguras Windows [Estándar+]
+    // T03: Temporales de sistema (%WINDIR%\Temp >12h) y reportes WER (>24h, sin DO) [Estándar+]
     // =========================================================================
     if tasks[2] {
         step_cursor += 1;
@@ -956,24 +1255,43 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 total_steps,
             },
         );
-        let sys_temp_wl = SafeWhitelist::system_temp_whitelist();
-        let tx_p1 = ctx.tx.clone();
-        let cb1 = move |f: f64| {
-            let _ = tx_p1.send(WorkerEvent::StageSubProgress {
-                tool: String::new(),
-                fraction_01: f * 0.5,
-                display: String::new(),
-            });
+        let s1 = if adaptive_plan.skip_sensitive_system_caches || wu_conflict.is_some() {
+            let reason = if let Some(r) = wu_conflict {
+                r.to_string()
+            } else if en {
+                "DefensiveLowImpact (adaptive protection)".to_string()
+            } else {
+                "DefensiveLowImpact (protección adaptativa)".to_string()
+            };
+            ctx.log(
+                LogLevel::Info,
+                LogMessage::WindowsUpdateGuardSkipped {
+                    task: "T03 (%WINDIR%\\Temp)",
+                    reason,
+                },
+            );
+            crate::core::cleaner::CleanStats::default()
+        } else {
+            let sys_temp_wl = SafeWhitelist::system_temp_whitelist();
+            let tx_p1 = ctx.tx.clone();
+            let cb1 = move |f: f64| {
+                let _ = tx_p1.send(WorkerEvent::StageSubProgress {
+                    tool: String::new(),
+                    fraction_01: f * 0.5,
+                    display: String::new(),
+                });
+            };
+            clean_directories_parallel_with_options(
+                &sys_temp_wl,
+                12,
+                ctx.cfg.simulation_mode,
+                ctx.cfg.cpu_load_pct,
+                ctx.cancel,
+                ctx.background_mode,
+                Some(&cb1),
+                &clean_opts,
+            )
         };
-        let s1 = clean_directories_parallel_with_progress(
-            &sys_temp_wl,
-            12,
-            ctx.cfg.simulation_mode,
-            ctx.cfg.cpu_load_pct,
-            ctx.cancel,
-            ctx.background_mode,
-            Some(&cb1),
-        );
         if s1.cancelled {
             return cancelled_outcome(ctx);
         }
@@ -986,7 +1304,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 display: String::new(),
             });
         };
-        let s2 = clean_directories_parallel_with_progress(
+        let s2 = clean_directories_parallel_with_options(
             &sys_cache_wl,
             24,
             ctx.cfg.simulation_mode,
@@ -994,6 +1312,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             ctx.cancel,
             ctx.background_mode,
             Some(&cb2),
+            &clean_opts,
         );
         if s2.cancelled {
             return cancelled_outcome(ctx);
@@ -1002,13 +1321,23 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         let files = s1.affected_files + s2.affected_files;
         let dirs = s1.affected_dirs + s2.affected_dirs;
         let bytes = s1.bytes_total + s2.bytes_total;
-        let skipped = s1.skipped_protected_or_recent + s2.skipped_protected_or_recent;
+        let locked = s1.skipped_locked + s2.skipped_locked;
+        let recent = s1.skipped_recent + s2.skipped_recent;
+        let protected = s1.skipped_protected + s2.skipped_protected;
         let mb = (bytes as f64) / 1_048_576.0;
 
         if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T03Sim { files, mb, skipped });
+            ctx.log(
+                LogLevel::Info,
+                LogMessage::T03Sim {
+                    files,
+                    mb,
+                    recent,
+                    protected,
+                },
+            );
             ctx.add_result(
-                "03_System_Temp_Caches",
+                "03_System_Temp_WER",
                 status_sim,
                 &format!("{files} ({mb:.2} MB)"),
                 status_sim,
@@ -1020,16 +1349,27 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     files,
                     dirs,
                     mb,
-                    skipped,
+                    locked,
+                    recent,
+                    protected,
                 },
             );
             ctx.add_result(
-                "03_System_Temp_Caches",
+                "03_System_Temp_WER",
                 "OK",
                 &format!("{files} ({mb:.2} MB)"),
                 "No (>12h/24h)",
             );
         }
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T03".to_string(),
+            sec,
+            files,
+            mb,
+            locked,
+            prot: recent + protected,
+        });
         ctx.complete_stage(StageId::T03, st);
     }
     if ctx.is_cancelled() {
@@ -1122,6 +1462,15 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 }
             }
         }
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T04".to_string(),
+            sec,
+            files: bin_items as usize,
+            mb: bin_mb,
+            locked: 0,
+            prot: 0,
+        });
         ctx.complete_stage(StageId::T04, st);
     }
     if ctx.is_cancelled() {
@@ -1129,7 +1478,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
     }
 
     // =========================================================================
-    // T05: Caché de Windows Update (SoftwareDistribution -> .bak) [Estándar+]
+    // T05: Optimización SSD (TRIM) y salud SMART NVMe [Estándar+]
     // =========================================================================
     if tasks[4] {
         step_cursor += 1;
@@ -1138,106 +1487,6 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             LogLevel::Section,
             LogMessage::Section {
                 stage: StageId::T05,
-                step_idx: step_cursor,
-                total_steps,
-            },
-        );
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let sd_path = PathBuf::from(&windir).join("SoftwareDistribution");
-        let sd_mb = compute_dir_size_bytes(&sd_path, ctx.cancel) as f64 / 1_048_576.0;
-        if ctx.is_cancelled() {
-            return cancelled_outcome(ctx);
-        }
-        if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T05Sim { mb: sd_mb });
-            ctx.add_result(
-                "05_WindowsUpdate_Cache",
-                status_sim,
-                &format!("{sd_mb:.1} MB"),
-                ".bak",
-            );
-        } else if ctx.is_admin {
-            for svc in ["wuauserv", "bits", "UsoSvc", "dosvc"] {
-                sc_service_action(
-                    "stop",
-                    svc,
-                    ctx.tx,
-                    ctx.cancel,
-                    ctx.background_mode,
-                    ctx.cfg.lang,
-                );
-            }
-            let ts_tag = current_timestamp_compact();
-            let bak_path = PathBuf::from(&windir).join(format!("SoftwareDistribution.bak_{ts_tag}"));
-            let renamed_ok =
-                sd_path.is_dir() && fs::rename(&sd_path, &bak_path).is_ok() && bak_path.is_dir();
-            for svc in ["bits", "wuauserv"] {
-                sc_service_action(
-                    "start",
-                    svc,
-                    ctx.tx,
-                    ctx.cancel,
-                    ctx.background_mode,
-                    ctx.cfg.lang,
-                );
-            }
-            if renamed_ok {
-                ctx.log(
-                    LogLevel::Ok,
-                    LogMessage::T05Ok {
-                        mb: sd_mb,
-                        tag: ts_tag.clone(),
-                    },
-                );
-                ctx.add_result(
-                    "05_WindowsUpdate_Cache",
-                    "OK",
-                    &format!("{sd_mb:.1} MB -> .bak_{ts_tag}"),
-                    ".bak",
-                );
-            } else {
-                ctx.log(LogLevel::Warn, LogMessage::T05Locked);
-                ctx.push_operational_warning(
-                    OperationalWarnCode::T05SoftwareDistributionLocked,
-                    "T05",
-                    if en {
-                        "SoftwareDistribution in use"
-                    } else {
-                        "SoftwareDistribution en uso"
-                    },
-                );
-                ctx.add_result(
-                    "05_WindowsUpdate_Cache",
-                    "WARN",
-                    if en { "In use" } else { "En uso" },
-                    ".bak",
-                );
-            }
-        } else {
-            ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
-            ctx.push_operational_warning(
-                OperationalWarnCode::AdminRequiredSkipped,
-                "T05",
-                no_admin_txt,
-            );
-            ctx.add_result("05_WindowsUpdate_Cache", status_skip, no_admin_txt, "N/A");
-        }
-        ctx.complete_stage(StageId::T05, st);
-    }
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // =========================================================================
-    // T06: Optimización SSD (TRIM) y salud SMART NVMe [Estándar+]
-    // =========================================================================
-    if tasks[5] {
-        step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T06, step_cursor, total_steps);
-        ctx.log(
-            LogLevel::Section,
-            LogMessage::Section {
-                stage: StageId::T06,
                 step_idx: step_cursor,
                 total_steps,
             },
@@ -1268,7 +1517,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 format!("{letter}: {}/{}", idx + 1, total_drives),
             );
             if ctx.cfg.simulation_mode {
-                ctx.log(LogLevel::Info, LogMessage::T06TrimSim { letter });
+                ctx.log(LogLevel::Info, LogMessage::T05TrimSim { letter });
                 trim_notes.push(format!("{letter}:{status_sim}"));
             } else if ctx.is_admin {
                 let vol = format!("{letter}:");
@@ -1284,24 +1533,24 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ) {
                     ChildOutcome::Cancelled => return cancelled_outcome(ctx),
                     ChildOutcome::Exited { code: 0, .. } => {
-                        ctx.log(LogLevel::Ok, LogMessage::T06TrimOk { letter });
+                        ctx.log(LogLevel::Ok, LogMessage::T05TrimOk { letter });
                         trim_notes.push(format!("{letter}:TRIM_OK"));
                     }
                     ChildOutcome::Exited { code, .. } => {
-                        ctx.log(LogLevel::Info, LogMessage::T06TrimSkipped { letter, code });
+                        ctx.log(LogLevel::Info, LogMessage::T05TrimSkipped { letter, code });
                         trim_notes.push(format!("{letter}:{status_skip}"));
                     }
                     ChildOutcome::Failed(e) => {
                         ctx.log(
                             LogLevel::Warn,
-                            LogMessage::T06TrimWarn {
+                            LogMessage::T05TrimWarn {
                                 letter,
                                 err: e.clone(),
                             },
                         );
                         ctx.push_operational_warning(
-                            OperationalWarnCode::T06TrimWarn,
-                            "T06",
+                            OperationalWarnCode::T05TrimWarn,
+                            "T05",
                             format!("{letter}: {e}"),
                         );
                     }
@@ -1314,34 +1563,43 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             );
         }
         ctx.add_result(
-            "06_SSD_TRIM_SMART",
+            "05_SSD_TRIM_SMART",
             if ctx.cfg.simulation_mode { status_sim } else { "OK" },
             &trim_notes.join(", "),
             "No",
         );
-        ctx.complete_stage(StageId::T06, st);
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T05".to_string(),
+            sec,
+            files: 0,
+            mb: 0.0,
+            locked: 0,
+            prot: 0,
+        });
+        ctx.complete_stage(StageId::T05, st);
     }
     if ctx.is_cancelled() {
         return cancelled_outcome(ctx);
     }
 
     // =========================================================================
-    // T07: Respaldo preventivo del Registro (FirewallPolicy) [Profundo]
+    // T06: Respaldo preventivo del Registro (FirewallPolicy) [Profundo]
     // =========================================================================
-    if tasks[6] {
+    if tasks[5] {
         step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T07, step_cursor, total_steps);
+        let st = ctx.begin_stage(StageId::T06, step_cursor, total_steps);
         ctx.log(
             LogLevel::Section,
             LogMessage::Section {
-                stage: StageId::T07,
+                stage: StageId::T06,
                 step_idx: step_cursor,
                 total_steps,
             },
         );
         if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T07Sim);
-            ctx.add_result("07_Registry_Backup", status_sim, "FirewallPolicy", ".reg");
+            ctx.log(LogLevel::Info, LogMessage::T06Sim);
+            ctx.add_result("06_Registry_Backup", status_sim, "FirewallPolicy", ".reg");
         } else if ctx.is_admin {
             let ts_tag = current_timestamp_compact();
             let reg_bak = ctx
@@ -1386,9 +1644,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                         MAX_REG_BACKUPS_KEEP,
                     ) {
                         Ok(RegBackupOutcome::UnchangedDuplicate) => {
-                            ctx.log(LogLevel::Ok, LogMessage::T07AlreadyUpToDate);
+                            ctx.log(LogLevel::Ok, LogMessage::T06AlreadyUpToDate);
                             ctx.add_result(
-                                "07_Registry_Backup",
+                                "06_Registry_Backup",
                                 "OK",
                                 if en {
                                     "FirewallPolicy (unchanged)"
@@ -1399,9 +1657,9 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                             );
                         }
                         Ok(RegBackupOutcome::SavedNew { .. }) => {
-                            ctx.log(LogLevel::Ok, LogMessage::T07Ok);
+                            ctx.log(LogLevel::Ok, LogMessage::T06Ok);
                             ctx.add_result(
-                                "07_Registry_Backup",
+                                "06_Registry_Backup",
                                 "OK",
                                 "FirewallPolicy (.reg)",
                                 ".reg",
@@ -1410,26 +1668,26 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                         Err(e) => {
                             let _ = fs::remove_file(&reg_tmp);
                             let err = e.to_string();
-                            ctx.log(LogLevel::Warn, LogMessage::T07WarnErr { err: err.clone() });
+                            ctx.log(LogLevel::Warn, LogMessage::T06WarnErr { err: err.clone() });
                             ctx.push_operational_warning(
-                                OperationalWarnCode::T07RegBackupWarn,
-                                "T07",
+                                OperationalWarnCode::T06RegBackupWarn,
+                                "T06",
                                 err.clone(),
                             );
-                            ctx.add_result("07_Registry_Backup", "WARN", &err, ".reg");
+                            ctx.add_result("06_Registry_Backup", "WARN", &err, ".reg");
                         }
                     }
                 }
                 ChildOutcome::Exited { code, .. } => {
                     let _ = fs::remove_file(&reg_tmp);
-                    ctx.log(LogLevel::Warn, LogMessage::T07WarnCode { code });
+                    ctx.log(LogLevel::Warn, LogMessage::T06WarnCode { code });
                     ctx.push_operational_warning(
-                        OperationalWarnCode::T07RegBackupWarn,
-                        "T07",
+                        OperationalWarnCode::T06RegBackupWarn,
+                        "T06",
                         format!("reg.exe code={code}"),
                     );
                     ctx.add_result(
-                        "07_Registry_Backup",
+                        "06_Registry_Backup",
                         "WARN",
                         &format!("code={code}"),
                         ".reg",
@@ -1437,40 +1695,49 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 }
                 ChildOutcome::Failed(e) => {
                     let _ = fs::remove_file(&reg_tmp);
-                    ctx.log(LogLevel::Warn, LogMessage::T07WarnErr { err: e.clone() });
+                    ctx.log(LogLevel::Warn, LogMessage::T06WarnErr { err: e.clone() });
                     ctx.push_operational_warning(
-                        OperationalWarnCode::T07RegBackupWarn,
-                        "T07",
+                        OperationalWarnCode::T06RegBackupWarn,
+                        "T06",
                         e.clone(),
                     );
-                    ctx.add_result("07_Registry_Backup", "WARN", &e, ".reg");
+                    ctx.add_result("06_Registry_Backup", "WARN", &e, ".reg");
                 }
             }
         } else {
             ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
             ctx.push_operational_warning(
                 OperationalWarnCode::AdminRequiredSkipped,
-                "T07",
+                "T06",
                 no_admin_txt,
             );
-            ctx.add_result("07_Registry_Backup", status_skip, no_admin_txt, "N/A");
+            ctx.add_result("06_Registry_Backup", status_skip, no_admin_txt, "N/A");
         }
-        ctx.complete_stage(StageId::T07, st);
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T06".to_string(),
+            sec,
+            files: 0,
+            mb: 0.0,
+            locked: 0,
+            prot: 0,
+        });
+        ctx.complete_stage(StageId::T06, st);
     }
     if ctx.is_cancelled() {
         return cancelled_outcome(ctx);
     }
 
     // =========================================================================
-    // T08: Comprobación NTFS, triaje de Minidumps (solo lectura) y Firewall [Estándar+]
+    // T07: Comprobación NTFS, triaje de Minidumps (solo lectura) y Firewall [Estándar+]
     // =========================================================================
-    if tasks[7] {
+    if tasks[6] {
         step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T08, step_cursor, total_steps);
+        let st = ctx.begin_stage(StageId::T07, step_cursor, total_steps);
         ctx.log(
             LogLevel::Section,
             LogMessage::Section {
-                stage: StageId::T08,
+                stage: StageId::T07,
                 step_idx: step_cursor,
                 total_steps,
             },
@@ -1514,7 +1781,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     }
                     ctx.log(
                         if is_dirty { LogLevel::Warn } else { LogLevel::Ok },
-                        LogMessage::T08DriveResult {
+                        LogMessage::T07DriveResult {
                             letter,
                             output: clean,
                         },
@@ -1527,14 +1794,14 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ChildOutcome::Failed(e) => {
                     ctx.log(
                         LogLevel::Warn,
-                        LogMessage::T08DriveErr {
+                        LogMessage::T07DriveErr {
                             letter,
                             err: e.clone(),
                         },
                     );
                     ctx.push_operational_warning(
-                        OperationalWarnCode::T08DriveQueryWarn,
-                        "T08",
+                        OperationalWarnCode::T07DriveQueryWarn,
+                        "T07",
                         format!("{letter}: {e}"),
                     );
                 }
@@ -1551,13 +1818,13 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         };
         ctx.log(
             dump_level,
-            LogMessage::T08Minidumps {
+            LogMessage::T07Minidumps {
                 total: dumps.total,
                 recent_7d: dumps.recent_7d,
             },
         );
         if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T08FirewallSim);
+            ctx.log(LogLevel::Info, LogMessage::T07FirewallSim);
         } else if ctx.is_admin {
             let sc = sys_tool("sc.exe");
             match run_child_tool(
@@ -1576,19 +1843,19 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                     let running = up.contains("RUNNING") || up.contains("4  ");
                     ctx.firewall_service_ok = Some(running);
                     if running {
-                        ctx.log(LogLevel::Ok, LogMessage::T08FirewallOk);
+                        ctx.log(LogLevel::Ok, LogMessage::T07FirewallOk);
                     } else {
-                        ctx.log(LogLevel::Warn, LogMessage::T08FirewallWarn);
+                        ctx.log(LogLevel::Warn, LogMessage::T07FirewallWarn);
                     }
                 }
                 ChildOutcome::Exited { .. } | ChildOutcome::Failed(_) => {
                     ctx.firewall_service_ok = Some(false);
-                    ctx.log(LogLevel::Warn, LogMessage::T08FirewallWarn);
+                    ctx.log(LogLevel::Warn, LogMessage::T07FirewallWarn);
                 }
             }
         }
         ctx.add_result(
-            "08_NTFS_Dumps_Firewall",
+            "07_NTFS_Dumps_Firewall",
             if ctx.cfg.simulation_mode { status_sim } else { "OK" },
             &format!(
                 "{} | Minidumps={}/{} (7d)",
@@ -1598,6 +1865,132 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             ),
             if en { "Read-only" } else { "Solo lectura" },
         );
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T07".to_string(),
+            sec,
+            files: 0,
+            mb: 0.0,
+            locked: 0,
+            prot: 0,
+        });
+        ctx.complete_stage(StageId::T07, st);
+    }
+    if ctx.is_cancelled() {
+        return cancelled_outcome(ctx);
+    }
+
+    // =========================================================================
+    // T08: Verificación solo lectura de imagen Windows (DISM /CheckHealth + /ScanHealth) [Profundo]
+    //      Jamás detiene servicios de Windows Update ni modifica el almacén de componentes
+    // =========================================================================
+    if tasks[7] {
+        step_cursor += 1;
+        let st = ctx.begin_stage(StageId::T08, step_cursor, total_steps);
+        ctx.log(
+            LogLevel::Section,
+            LogMessage::Section {
+                stage: StageId::T08,
+                step_idx: step_cursor,
+                total_steps,
+            },
+        );
+        if ctx.cfg.simulation_mode {
+            ctx.log(LogLevel::Info, LogMessage::T08DismSim);
+            ctx.add_result(
+                "08_DISM_ScanHealth_RO",
+                status_sim,
+                "DISM /CheckHealth + /ScanHealth",
+                if en { "Read-only" } else { "Solo lectura" },
+            );
+        } else if let Some(reason) = wu_conflict {
+            ctx.log(
+                LogLevel::Info,
+                LogMessage::WindowsUpdateGuardSkipped {
+                    task: "T08 (DISM /ScanHealth)",
+                    reason: reason.to_string(),
+                },
+            );
+            ctx.push_operational_warning(
+                OperationalWarnCode::WindowsUpdateActiveSkipped,
+                "T08",
+                reason,
+            );
+            ctx.add_result("08_DISM_ScanHealth_RO", status_skip, reason, "N/A");
+        } else if ctx.is_admin {
+            let dism = sys_tool("dism.exe");
+            // Paso rápido /CheckHealth (solo lectura)
+            if let ChildOutcome::Cancelled = run_child_tool(
+                &dism,
+                &["/Online", "/Cleanup-Image", "/CheckHealth"],
+                120,
+                false,
+                ctx.tx,
+                ctx.cancel,
+                ctx.background_mode,
+                ctx.cfg.lang,
+            ) {
+                return cancelled_outcome(ctx);
+            }
+            // Paso completo /ScanHealth (100 % solo lectura, sin modificar WinSxS ni CBS)
+            match run_child_tool(
+                &dism,
+                &["/Online", "/Cleanup-Image", "/ScanHealth"],
+                900,
+                true,
+                ctx.tx,
+                ctx.cancel,
+                ctx.background_mode,
+                ctx.cfg.lang,
+            ) {
+                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
+                ChildOutcome::Exited { code, output } => {
+                    let reports_corruption = dism_output_reports_corruption(&output);
+                    if code == 0 && !reports_corruption {
+                        ctx.log(LogLevel::Ok, LogMessage::T08DismOk);
+                        ctx.add_result(
+                            "08_DISM_ScanHealth_RO",
+                            "OK",
+                            "code=0 (read-only)",
+                            if en { "Read-only" } else { "Solo lectura" },
+                        );
+                    } else {
+                        ctx.log(LogLevel::Warn, LogMessage::T08DismRepairableWarn { code });
+                        ctx.push_operational_warning(
+                            OperationalWarnCode::T08DismWarn,
+                            "T08",
+                            if reports_corruption {
+                                format!("DISM /ScanHealth repairable (code={code})")
+                            } else {
+                                format!("DISM /ScanHealth code={code}")
+                            },
+                        );
+                        ctx.add_result(
+                            "08_DISM_ScanHealth_RO",
+                            "WARN",
+                            &format!("code={code}"),
+                            if en { "Read-only" } else { "Solo lectura" },
+                        );
+                    }
+                }
+                ChildOutcome::Failed(e) => {
+                    ctx.log(LogLevel::Error, LogMessage::T08DismErrExec { err: e.clone() });
+                    ctx.add_result("08_DISM_ScanHealth_RO", "ERROR", &e, "N/A");
+                }
+            }
+        } else {
+            ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
+            ctx.add_result("08_DISM_ScanHealth_RO", status_skip, no_admin_txt, "N/A");
+        }
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T08".to_string(),
+            sec,
+            files: 0,
+            mb: 0.0,
+            locked: 0,
+            prot: 0,
+        });
         ctx.complete_stage(StageId::T08, st);
     }
     if ctx.is_cancelled() {
@@ -1605,7 +1998,8 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
     }
 
     // =========================================================================
-    // T09: Reparación de imagen de Windows (DISM /RestoreHealth) [Profundo]
+    // T09: Verificación solo lectura SFC (/verifyonly) y repositorio WMI [Profundo]
+    //      Sin reconstrucciones de contadores ni reinicios destructivos de pila de red
     // =========================================================================
     if tasks[8] {
         step_cursor += 1;
@@ -1619,172 +2013,71 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             },
         );
         if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T09Sim);
-            ctx.add_result("09_DISM_RestoreHealth", status_sim, "DISM /RestoreHealth", "N/A");
+            ctx.log(LogLevel::Info, LogMessage::T09SfcSim);
+            ctx.add_result(
+                "09_SFC_VerifyOnly_WMI",
+                status_sim,
+                "SFC /verifyonly + WMI",
+                if en { "Read-only" } else { "Solo lectura" },
+            );
         } else if ctx.is_admin {
-            for svc in ["wuauserv", "bits", "cryptsvc"] {
-                sc_service_action(
-                    "stop",
-                    svc,
-                    ctx.tx,
-                    ctx.cancel,
-                    ctx.background_mode,
-                    ctx.cfg.lang,
-                );
-            }
-            for svc in ["cryptsvc", "bits", "wuauserv"] {
-                sc_service_action(
-                    "start",
-                    svc,
-                    ctx.tx,
-                    ctx.cancel,
-                    ctx.background_mode,
-                    ctx.cfg.lang,
-                );
-            }
-            let dism = sys_tool("dism.exe");
-            match run_child_tool(
-                &dism,
-                &["/Online", "/Cleanup-Image", "/RestoreHealth"],
-                1500,
-                true,
-                ctx.tx,
-                ctx.cancel,
-                ctx.background_mode,
-                ctx.cfg.lang,
-            ) {
-                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
-                ChildOutcome::Exited { code: 0, .. } => {
-                    ctx.log(LogLevel::Ok, LogMessage::T09Ok);
-                    ctx.add_result("09_DISM_RestoreHealth", "OK", "code=0", "No");
-                }
-                ChildOutcome::Exited { code, .. } => {
-                    ctx.log(LogLevel::Error, LogMessage::T09ErrCode { code });
-                    ctx.add_result("09_DISM_RestoreHealth", "ERROR", &format!("code={code}"), "N/A");
-                }
-                ChildOutcome::Failed(e) => {
-                    ctx.log(LogLevel::Error, LogMessage::T09ErrExec { err: e.clone() });
-                    ctx.add_result("09_DISM_RestoreHealth", "ERROR", &e, "N/A");
-                }
-            }
-        } else {
-            ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
-            ctx.add_result("09_DISM_RestoreHealth", status_skip, no_admin_txt, "N/A");
-        }
-        ctx.complete_stage(StageId::T09, st);
-    }
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // =========================================================================
-    // T10: Limpieza de componentes WinSxS (/StartComponentCleanup) [Profundo]
-    // =========================================================================
-    if tasks[9] {
-        step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T10, step_cursor, total_steps);
-        ctx.log(
-            LogLevel::Section,
-            LogMessage::Section {
-                stage: StageId::T10,
-                step_idx: step_cursor,
-                total_steps,
-            },
-        );
-        if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T10Sim);
-            ctx.add_result("10_WinSxS_Cleanup", status_sim, "WinSxS", "N/A");
-        } else if ctx.is_admin {
-            let dism = sys_tool("dism.exe");
-            match run_child_tool(
-                &dism,
-                &["/Online", "/Cleanup-Image", "/StartComponentCleanup"],
-                1200,
-                true,
-                ctx.tx,
-                ctx.cancel,
-                ctx.background_mode,
-                ctx.cfg.lang,
-            ) {
-                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
-                ChildOutcome::Exited { code: 0, .. } => {
-                    ctx.log(LogLevel::Ok, LogMessage::T10Ok);
-                    ctx.add_result("10_WinSxS_Cleanup", "OK", "code=0", "No");
-                }
-                ChildOutcome::Exited { code, .. } => {
-                    ctx.log(LogLevel::Error, LogMessage::T10ErrCode { code });
-                    ctx.add_result("10_WinSxS_Cleanup", "ERROR", &format!("code={code}"), "N/A");
-                }
-                ChildOutcome::Failed(e) => {
-                    ctx.log(LogLevel::Error, LogMessage::T10ErrExec { err: e.clone() });
-                    ctx.add_result("10_WinSxS_Cleanup", "ERROR", &e, "N/A");
-                }
-            }
-        } else {
-            ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
-            ctx.add_result("10_WinSxS_Cleanup", status_skip, no_admin_txt, "N/A");
-        }
-        ctx.complete_stage(StageId::T10, st);
-    }
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // =========================================================================
-    // T11: Archivos protegidos (SFC /scannow), repositorio WMI y Winsock [Profundo]
-    // =========================================================================
-    if tasks[10] {
-        step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T11, step_cursor, total_steps);
-        ctx.log(
-            LogLevel::Section,
-            LogMessage::Section {
-                stage: StageId::T11,
-                step_idx: step_cursor,
-                total_steps,
-            },
-        );
-        if ctx.cfg.simulation_mode {
-            ctx.log(LogLevel::Info, LogMessage::T11SfcSim);
-            ctx.log(LogLevel::Info, LogMessage::T11WinsockSim);
-            ctx.add_result("11_SFC_WMI_Winsock", status_sim, "SFC + WMI + Winsock", "N/A");
-        } else if ctx.is_admin {
-            // 11a. SFC /scannow
-            let sfc = sys_tool("sfc.exe");
             let mut sfc_status = "OK";
-            match run_child_tool(
-                &sfc,
-                &["/scannow"],
-                1200,
-                true,
-                ctx.tx,
-                ctx.cancel,
-                ctx.background_mode,
-                ctx.cfg.lang,
-            ) {
-                ChildOutcome::Cancelled => return cancelled_outcome(ctx),
-                ChildOutcome::Exited { code: 0, .. } => {
-                    ctx.log(LogLevel::Ok, LogMessage::T11SfcOk);
-                }
-                ChildOutcome::Exited { code, .. } => {
-                    sfc_status = "WARN";
-                    ctx.log(LogLevel::Warn, LogMessage::T11SfcWarnCode { code });
-                    ctx.push_operational_warning(
-                        OperationalWarnCode::T11SfcWarn,
-                        "T11",
-                        format!("sfc.exe code={code}"),
-                    );
-                }
-                ChildOutcome::Failed(e) => {
-                    sfc_status = "ERROR";
-                    ctx.log(LogLevel::Error, LogMessage::T11SfcErrExec { err: e });
+            if let Some(reason) = wu_conflict {
+                ctx.log(
+                    LogLevel::Info,
+                    LogMessage::WindowsUpdateGuardSkipped {
+                        task: "T09 (sfc /verifyonly)",
+                        reason: reason.to_string(),
+                    },
+                );
+                ctx.push_operational_warning(
+                    OperationalWarnCode::WindowsUpdateActiveSkipped,
+                    "T09",
+                    reason,
+                );
+                sfc_status = status_skip;
+            } else {
+                let sfc = sys_tool("sfc.exe");
+                match run_child_tool(
+                    &sfc,
+                    &["/verifyonly"],
+                    900,
+                    true,
+                    ctx.tx,
+                    ctx.cancel,
+                    ctx.background_mode,
+                    ctx.cfg.lang,
+                ) {
+                    ChildOutcome::Cancelled => return cancelled_outcome(ctx),
+                    ChildOutcome::Exited { code, output } => {
+                        let reports_violation = sfc_output_reports_violations(&output);
+                        if code == 0 && !reports_violation {
+                            ctx.log(LogLevel::Ok, LogMessage::T09SfcOk);
+                        } else {
+                            sfc_status = "WARN";
+                            ctx.log(LogLevel::Warn, LogMessage::T09SfcWarnCode { code });
+                            ctx.push_operational_warning(
+                                OperationalWarnCode::T09SfcWarn,
+                                "T09",
+                                if reports_violation {
+                                    format!("sfc /verifyonly integrity violations (code={code})")
+                                } else {
+                                    format!("sfc /verifyonly code={code}")
+                                },
+                            );
+                        }
+                    }
+                    ChildOutcome::Failed(e) => {
+                        sfc_status = "ERROR";
+                        ctx.log(LogLevel::Error, LogMessage::T09SfcErrExec { err: e });
+                    }
                 }
             }
             if ctx.is_cancelled() {
                 return cancelled_outcome(ctx);
             }
 
-            // 11b. WMI & contadores de rendimiento
+            // Verificación WMI: repara únicamente si reporta inconsistencia real
             let winmgmt = sys_tool("winmgmt.exe");
             match run_child_tool(
                 &winmgmt,
@@ -1800,15 +2093,18 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 ChildOutcome::Exited { output, .. } => {
                     let clean = output.replace(['\r', '\n'], " ").trim().to_string();
                     let lower = clean.to_ascii_lowercase();
-                    let wmi_ok = !lower.contains("inconsistent")
-                        && !lower.contains("incoherente")
-                        && (lower.contains("consistent") || lower.contains("coherente"));
+                    let wmi_inconsistent =
+                        lower.contains("inconsistent") || lower.contains("incoherente");
                     ctx.log(
-                        if wmi_ok { LogLevel::Ok } else { LogLevel::Warn },
-                        LogMessage::T11WmiStatus { output: clean },
+                        if wmi_inconsistent {
+                            LogLevel::Warn
+                        } else {
+                            LogLevel::Ok
+                        },
+                        LogMessage::T09WmiStatus { output: clean },
                     );
-                    if !wmi_ok {
-                        let _ = run_child_tool(
+                    if wmi_inconsistent {
+                        if let ChildOutcome::Cancelled = run_child_tool(
                             &winmgmt,
                             &["/salvagerepository"],
                             120,
@@ -1817,70 +2113,52 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                             ctx.cancel,
                             ctx.background_mode,
                             ctx.cfg.lang,
-                        );
+                        ) {
+                            return cancelled_outcome(ctx);
+                        }
+                        ctx.log(LogLevel::Ok, LogMessage::T09WmiSalvaged);
                     }
-                    let lodctr = sys_tool("lodctr.exe");
-                    let _ = run_child_tool(
-                        &lodctr,
-                        &["/r"],
-                        60,
-                        false,
-                        ctx.tx,
-                        ctx.cancel,
-                        ctx.background_mode,
-                        ctx.cfg.lang,
-                    );
-                    ctx.log(LogLevel::Ok, LogMessage::T11WmiCountersOk);
                 }
                 ChildOutcome::Failed(e) => {
-                    ctx.log(LogLevel::Warn, LogMessage::T11WmiWarnErr { err: e.clone() });
-                    ctx.push_operational_warning(
-                        OperationalWarnCode::T11WmiWarn,
-                        "T11",
-                        e,
-                    );
+                    ctx.log(LogLevel::Warn, LogMessage::T09WmiWarnErr { err: e.clone() });
+                    ctx.push_operational_warning(OperationalWarnCode::T09WmiWarn, "T09", e);
                 }
             }
-            if ctx.is_cancelled() {
-                return cancelled_outcome(ctx);
-            }
-
-            // 11c. Catálogo Winsock
-            let netsh = sys_tool("netsh.exe");
-            if let ChildOutcome::Cancelled = run_child_tool(
-                &netsh,
-                &["winsock", "reset"],
-                30,
-                false,
-                ctx.tx,
-                ctx.cancel,
-                ctx.background_mode,
-                ctx.cfg.lang,
-            ) {
-                return cancelled_outcome(ctx);
-            }
-            ctx.log(LogLevel::Ok, LogMessage::T11WinsockOk);
-            ctx.add_result("11_SFC_WMI_Winsock", sfc_status, "SFC + WMI + Winsock", "No");
+            ctx.add_result(
+                "09_SFC_VerifyOnly_WMI",
+                sfc_status,
+                "SFC /verifyonly + WMI verify",
+                if en { "Read-only" } else { "Solo lectura" },
+            );
         } else {
             ctx.log(LogLevel::Warn, LogMessage::AdminRequiredSkipped);
-            ctx.add_result("11_SFC_WMI_Winsock", status_skip, no_admin_txt, "N/A");
+            ctx.add_result("09_SFC_VerifyOnly_WMI", status_skip, no_admin_txt, "N/A");
         }
-        ctx.complete_stage(StageId::T11, st);
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T09".to_string(),
+            sec,
+            files: 0,
+            mb: 0.0,
+            locked: 0,
+            prot: 0,
+        });
+        ctx.complete_stage(StageId::T09, st);
     }
     if ctx.is_cancelled() {
         return cancelled_outcome(ctx);
     }
 
     // =========================================================================
-    // T12: Escáner paralelo de integridad de archivos personales [Profundo]
+    // T10: Escáner paralelo de integridad de archivos personales v2 [Profundo]
     // =========================================================================
-    if tasks[11] {
+    if tasks[9] {
         step_cursor += 1;
-        let st = ctx.begin_stage(StageId::T12, step_cursor, total_steps);
+        let st = ctx.begin_stage(StageId::T10, step_cursor, total_steps);
         ctx.log(
             LogLevel::Section,
             LogMessage::Section {
-                stage: StageId::T12,
+                stage: StageId::T10,
                 step_idx: step_cursor,
                 total_steps,
             },
@@ -1894,12 +2172,13 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
                 display: String::new(),
             });
         };
-        let summary = scan_personal_files_parallel(
+        let summary = scan_personal_files_parallel_with_threads(
             &scan_roots,
             &ctx.cfg.integrity_exclude_dirs,
             ctx.cfg.cpu_load_pct,
             ctx.cancel,
             ctx.background_mode,
+            Some(adaptive_plan.recommended_threads),
             Some(&cb_scan),
         );
         if summary.cancelled {
@@ -1919,7 +2198,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         for c in summary.corrupt_files.iter().take(25) {
             ctx.log(
                 LogLevel::Warn,
-                LogMessage::T12CorruptFile {
+                LogMessage::T10CorruptFile {
                     path: c.path.display().to_string(),
                     reason: c.reason,
                 },
@@ -1931,13 +2210,13 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             } else {
                 LogLevel::Warn
             },
-            LogMessage::T12Summary {
+            LogMessage::T10Summary {
                 corrupt: corrupt_count,
                 scanned: summary.total_scanned,
             },
         );
         ctx.add_result(
-            "12_Personal_Integrity",
+            "10_Personal_Integrity",
             if corrupt_count == 0 { "OK" } else { "WARN" },
             &if en {
                 format!(
@@ -1952,14 +2231,23 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             },
             if en { "Read-only" } else { "Solo lectura" },
         );
-        ctx.complete_stage(StageId::T12, st);
+        let sec = st.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
+        adaptive_task_telemetry.push(AdaptiveTaskTelemetry {
+            id: "T10".to_string(),
+            sec,
+            files: summary.total_scanned,
+            mb: 0.0,
+            locked: summary.skipped_locked,
+            prot: summary.excluded_dirs,
+        });
+        ctx.complete_stage(StageId::T10, st);
     }
     if ctx.is_cancelled() {
         return cancelled_outcome(ctx);
     }
 
     // =========================================================================
-    // RPT: Informe localizado y cierre
+    // RPT: Informe localizado, retención de 20 logs y cierre
     // =========================================================================
     let st_rpt = ctx.begin_stage(StageId::Rpt, 0, 0);
     if primary_ssd.is_none() {
@@ -2069,9 +2357,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
         None
     };
     save_journal_entries(&ctx.cfg.paths.diario_path, &ctx.journal);
-    if !ctx.cfg.simulation_mode {
-        let _ = crate::metrics::smart_purge_artifacts(&ctx.cfg.paths.logs_dir);
-    }
+    let _ = prune_old_report_logs(&ctx.cfg.paths.logs_dir, MAX_REPORT_LOGS_KEEP);
     ctx.complete_stage(StageId::Rpt, st_rpt);
 
     let had_errors = ctx.error_count > 0;
@@ -2101,7 +2387,7 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             },
             profile_label: resolved_label,
             selected_tasks: Some(total_steps),
-            total_profile_tasks: Some(12),
+            total_profile_tasks: Some(10),
             initial_eta_sec: ctx.cfg.initial_eta_sec,
             actual_sec,
             errors: ctx.error_count,
@@ -2110,383 +2396,12 @@ fn run_maintenance(ctx: &mut RunContext<'_>, profile: Profile, tasks: [bool; 12]
             firewall_service_ok: ctx.firewall_service_ok,
             corrupt_files_count: corrupt_count,
             corrupt_file_paths: corrupt_paths,
-            ran_t11_counters: tasks[10] && !ctx.cfg.simulation_mode && ctx.is_admin,
+            adaptive_plan: Box::new(adaptive_plan),
+            adaptive_task_telemetry,
         }),
         primary_ssd: Box::new(primary_ssd),
         specs: Box::new(specs),
     }
-}
-
-fn run_general_optimization(ctx: &mut RunContext<'_>) -> RunOutcome {
-    let en = ctx.en();
-    let status_sim = if en { "SIMULATED" } else { "SIMULADO" };
-
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::GeneralOptStart {
-            version: APP_VERSION,
-            simulation: ctx.cfg.simulation_mode,
-        },
-    );
-
-    let cache_wl = SafeWhitelist::default_general_cache_whitelist();
-
-    // OPT01: Miniaturas e iconos sin cerrar Explorer
-    let st1 = ctx.begin_stage(StageId::Opt01, 1, 4);
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::Section {
-            stage: StageId::Opt01,
-            step_idx: 1,
-            total_steps: 4,
-        },
-    );
-    if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        let exp_dir = PathBuf::from(la).join("Microsoft\\Windows\\Explorer");
-        let s = clean_matching_files_parallel(
-            &exp_dir,
-            &["thumbcache_", "iconcache_"],
-            ".db",
-            &cache_wl,
-            ctx.cfg.simulation_mode,
-            ctx.cancel,
-            ctx.background_mode,
-        );
-        if s.cancelled {
-            return cancelled_outcome(ctx);
-        }
-        let mb = (s.bytes_total as f64) / 1_048_576.0;
-        ctx.log(
-            LogLevel::Ok,
-            LogMessage::Opt01Summary {
-                simulation: ctx.cfg.simulation_mode,
-                files: s.affected_files,
-                mb,
-                locked: s.skipped_locked,
-            },
-        );
-        ctx.add_result(
-            "OPT_01_Thumbnails_Icons",
-            if ctx.cfg.simulation_mode { status_sim } else { "OK" },
-            &format!("{} ({mb:.2} MB)", s.affected_files),
-            "Auto",
-        );
-    }
-    ctx.complete_stage(StageId::Opt01, st1);
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // OPT02: Cachés generales seguras con Rayon (>24h, sin tocar shaders GPU)
-    let st2 = ctx.begin_stage(StageId::Opt02, 2, 4);
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::Section {
-            stage: StageId::Opt02,
-            step_idx: 2,
-            total_steps: 4,
-        },
-    );
-    let gen_roots: Vec<PathBuf> = cache_wl
-        .roots()
-        .iter()
-        .filter(|r| {
-            !r.to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with("\\explorer")
-        })
-        .cloned()
-        .collect();
-    let gen_wl = SafeWhitelist::from_roots(&gen_roots);
-    let tx_opt2 = ctx.tx.clone();
-    let cb_opt2 = move |f: f64| {
-        let _ = tx_opt2.send(WorkerEvent::StageSubProgress {
-            tool: String::new(),
-            fraction_01: f,
-            display: String::new(),
-        });
-    };
-    let g_stats = clean_directories_parallel_with_progress(
-        &gen_wl,
-        24,
-        ctx.cfg.simulation_mode,
-        ctx.cfg.cpu_load_pct,
-        ctx.cancel,
-        ctx.background_mode,
-        Some(&cb_opt2),
-    );
-    if g_stats.cancelled {
-        return cancelled_outcome(ctx);
-    }
-    let mb = (g_stats.bytes_total as f64) / 1_048_576.0;
-    ctx.log(
-        LogLevel::Ok,
-        LogMessage::Opt02Summary {
-            simulation: ctx.cfg.simulation_mode,
-            files: g_stats.affected_files,
-            mb,
-            skipped: g_stats.skipped_protected_or_recent,
-        },
-    );
-    ctx.add_result(
-        "OPT_02_General_Caches",
-        if ctx.cfg.simulation_mode { status_sim } else { "OK" },
-        &format!("{} ({mb:.2} MB)", g_stats.affected_files),
-        "Auto",
-    );
-    ctx.complete_stage(StageId::Opt02, st2);
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // OPT03: DNS e iconos
-    let st3 = ctx.begin_stage(StageId::Opt03, 3, 4);
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::Section {
-            stage: StageId::Opt03,
-            step_idx: 3,
-            total_steps: 4,
-        },
-    );
-    if ctx.cfg.simulation_mode {
-        ctx.log(LogLevel::Info, LogMessage::Opt03Sim);
-        ctx.add_result("OPT_03_DNS_Icons", status_sim, status_sim, "OK");
-    } else {
-        let ipcfg = sys_tool("ipconfig.exe");
-        if let ChildOutcome::Cancelled = run_child_tool(
-            &ipcfg,
-            &["/flushdns"],
-            20,
-            false,
-            ctx.tx,
-            ctx.cancel,
-            ctx.background_mode,
-            ctx.cfg.lang,
-        ) {
-            return cancelled_outcome(ctx);
-        }
-        let ie4u = sys_tool("ie4uinit.exe");
-        if ie4u.is_file() {
-            let _ = run_child_tool(
-                &ie4u,
-                &["-show"],
-                15,
-                false,
-                ctx.tx,
-                ctx.cancel,
-                ctx.background_mode,
-                ctx.cfg.lang,
-            );
-        }
-        ctx.log(LogLevel::Ok, LogMessage::Opt03Ok);
-        ctx.add_result("OPT_03_DNS_Icons", "OK", "DNS + Icons", "OK");
-    }
-    ctx.complete_stage(StageId::Opt03, st3);
-    if ctx.is_cancelled() {
-        return cancelled_outcome(ctx);
-    }
-
-    // OPT04: Ajustes reversibles de rendimiento + informe
-    let st4 = ctx.begin_stage(StageId::Opt04, 4, 4);
-    ctx.log(
-        LogLevel::Section,
-        LogMessage::Section {
-            stage: StageId::Opt04,
-            step_idx: 4,
-            total_steps: 4,
-        },
-    );
-    let reg = sys_tool("reg.exe");
-    if !ctx.cfg.simulation_mode {
-        let _ = run_child_tool(
-            &reg,
-            &[
-                "add",
-                "HKCU\\Control Panel\\Desktop",
-                "/v",
-                "MenuShowDelay",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "100",
-                "/f",
-            ],
-            15,
-            false,
-            ctx.tx,
-            ctx.cancel,
-            ctx.background_mode,
-            ctx.cfg.lang,
-        );
-        let _ = run_child_tool(
-            &reg,
-            &[
-                "add",
-                "HKCU\\Control Panel\\Mouse",
-                "/v",
-                "MouseHoverTime",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "150",
-                "/f",
-            ],
-            15,
-            false,
-            ctx.tx,
-            ctx.cancel,
-            ctx.background_mode,
-            ctx.cfg.lang,
-        );
-        ctx.log(LogLevel::Ok, LogMessage::Opt04Ok);
-    } else {
-        ctx.log(LogLevel::Info, LogMessage::Opt04Sim);
-    }
-    ctx.add_result(
-        "OPT_04_Safe_Tweaks",
-        if ctx.cfg.simulation_mode { status_sim } else { "OK" },
-        "MenuShowDelay=100ms | MouseHoverTime=150ms",
-        "OK",
-    );
-
-    let disks = scan_all_disks_smart_localized(ctx.cfg.lang);
-    let primary_ssd = select_primary_ssd(&disks);
-    let specs = collect_system_specs_localized(
-        primary_ssd.as_ref().map(|d| d.summary_line.as_str()),
-        &ctx.cfg.thermal_ctx,
-        ctx.cfg.lang,
-    );
-    let actual_sec = ctx.started_at.elapsed().as_secs_f64().max(MIN_STAGE_SEC);
-    let elapsed_label = format_duration_short(ctx.started_at.elapsed());
-    let eta_vs_actual =
-        format_eta_vs_actual_line(ctx.cfg.lang, ctx.cfg.initial_eta_sec, actual_sec);
-
-    let report_path = ctx.cfg.paths.logs_dir.join(format!(
-        "Informe_Optimizacion_{}.log",
-        current_timestamp_compact()
-    ));
-    let sim_suffix = if ctx.cfg.simulation_mode {
-        if en {
-            " (simulation mode)"
-        } else {
-            " (modo simulado)"
-        }
-    } else {
-        ""
-    };
-    let mut report = String::new();
-    report.push_str(
-        "================================================================================\r\n",
-    );
-    if en {
-        report.push_str(&format!(
-            " LIMPIA WINDOWS {APP_VERSION} · GENERAL OPTIMIZATION REPORT{sim_suffix}\r\n"
-        ));
-    } else {
-        report.push_str(&format!(
-            " LIMPIA WINDOWS {APP_VERSION} · INFORME DE OPTIMIZACIÓN GENERAL{sim_suffix}\r\n"
-        ));
-    }
-    report.push_str(
-        "================================================================================\r\n",
-    );
-    report.push_str(&format!(
-        "{}: {} | {}: {elapsed_label}{sim_suffix}\r\n",
-        if en { "Date" } else { "Fecha" },
-        current_timestamp_display(),
-        if en { "Duration" } else { "Duración" },
-    ));
-    report.push_str(&format!("{eta_vs_actual}\r\n"));
-    report.push_str(&format!("CPU: {}\r\n", specs.cpu_line));
-    report.push_str(&format!("GPU: {}\r\n", specs.gpu_line));
-    report.push_str(&format!(
-        "{}: {}\r\n\r\n",
-        if en { "RAM/Board" } else { "RAM/Placa" },
-        specs.ram_mobo_line
-    ));
-    for line in &ctx.task_results {
-        report.push_str(line);
-        report.push_str("\r\n");
-    }
-    report.push_str(if en {
-        "\r\n--- DETAILED ACTIVITY LOG ---\r\n"
-    } else {
-        "\r\n--- REGISTRO DETALLADO ---\r\n"
-    });
-    for tl in &ctx.timeline {
-        report.push_str(tl);
-        report.push_str("\r\n");
-    }
-    let saved_report = if fs::write(&report_path, report).is_ok() {
-        Some(report_path)
-    } else {
-        None
-    };
-    save_journal_entries(&ctx.cfg.paths.diario_path, &ctx.journal);
-    if !ctx.cfg.simulation_mode {
-        let _ = crate::metrics::smart_purge_artifacts(&ctx.cfg.paths.logs_dir);
-    }
-    ctx.complete_stage(StageId::Opt04, st4);
-
-    let had_errors = ctx.error_count > 0;
-    RunOutcome::Completed {
-        had_errors,
-        elapsed_label,
-        report_path: saved_report,
-        metrics_update: Box::new(RunMetricsUpdate {
-            timestamp: current_timestamp_iso(),
-            mode: if ctx.cfg.simulation_mode {
-                if en { "Simulated" } else { "Simulado" }.to_string()
-            } else {
-                if en { "Standard" } else { "Estándar" }.to_string()
-            },
-            profile_label: ctx.profile_name.clone(),
-            selected_tasks: Some(4),
-            total_profile_tasks: Some(4),
-            initial_eta_sec: ctx.cfg.initial_eta_sec,
-            actual_sec,
-            errors: ctx.error_count,
-            operational_warnings: ctx.operational_warnings.clone(),
-            dirty_ntfs_volumes: Vec::new(),
-            firewall_service_ok: None,
-            corrupt_files_count: -1,
-            corrupt_file_paths: Vec::new(),
-            ran_t11_counters: false,
-        }),
-        primary_ssd: Box::new(primary_ssd),
-        specs: Box::new(specs),
-    }
-}
-
-fn compute_dir_size_bytes(dir: &Path, cancel: &AtomicBool) -> u64 {
-    if !dir.is_dir() || crate::core::safety::is_reparse_point(dir) {
-        return 0;
-    }
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return total;
-        }
-        let Ok(rd) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if crate::core::safety::is_reparse_point(&p) {
-                continue;
-            }
-            if let Ok(md) = entry.metadata() {
-                if md.is_dir() {
-                    stack.push(p);
-                } else {
-                    total = total.saturating_add(md.len());
-                }
-            }
-        }
-    }
-    total
 }
 
 #[cfg(test)]
@@ -2494,33 +2409,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v100_profiles_are_strictly_progressive_and_basic_is_ultra_light() {
+    fn v130_profiles_are_strictly_progressive_and_safe_for_windows_update() {
         let basic = Profile::Basico.default_tasks();
         let standard = Profile::Estandar.default_tasks();
         let deep = Profile::Profundo.default_tasks();
 
-        // Básico: estrictamente T01 + T02 (2 tareas, riesgo cero, sin comandos largos de sistema)
+        // Básico: estrictamente T01 + T02 (2 tareas, riesgo cero)
         assert_eq!(basic.iter().filter(|&&b| b).count(), 2);
         assert!(basic[0] && basic[1]);
         for &heavy in &basic[2..] {
             assert!(!heavy, "Basic profile must not include heavy/system tasks");
         }
 
-        // Estándar: superconjunto de Básico (7 tareas seguras, sin DISM/WinSxS/SFC/WMI/escáner)
-        assert_eq!(standard.iter().filter(|&&b| b).count(), 7);
-        for i in 0..12 {
+        // Estándar: 6 tareas seguras (sin Windows Update, sin DISM/SFC/escáner)
+        assert_eq!(standard.iter().filter(|&&b| b).count(), 6);
+        for i in 0..10 {
             if basic[i] {
                 assert!(standard[i], "Standard must include all Basic tasks");
             }
         }
-        assert!(!standard[8] && !standard[9] && !standard[10] && !standard[11]);
+        assert!(!standard[5] && !standard[7] && !standard[8] && !standard[9]);
 
-        // Profundo: todas las 12 tareas
-        assert_eq!(deep.iter().filter(|&&b| b).count(), 12);
+        // Profundo: todas las 10 tareas seguras
+        assert_eq!(deep.iter().filter(|&&b| b).count(), 10);
+        assert_eq!(TASK_KEYS.len(), 10);
+        assert!(!TASK_KEYS.iter().any(|k| k.starts_with("OPT")));
+
+        // Verificar que ninguna tarea activa usa comandos destructivos de Windows Update o red
+        let src = include_str!("tasks.rs");
+        let prod_code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for forbidden in [
+            "/ResetBase",
+            "/StartComponentCleanup",
+            "/RestoreHealth",
+            "SoftwareDistribution",
+            "winsock",
+            "lodctr",
+            "cryptsvc",
+            "run_general_optimization",
+        ] {
+            assert!(
+                !prod_code.contains(forbidden),
+                "Active tasks.rs must never invoke forbidden Windows Update/destructive token: {forbidden}"
+            );
+        }
     }
 
     #[test]
-    fn risk_confirmation_triggers_only_for_deep_or_system_repair_tasks() {
+    fn risk_confirmation_triggers_only_for_deep_or_advanced_diagnostic_tasks() {
         let basic = Profile::Basico.default_tasks();
         let standard = Profile::Estandar.default_tasks();
         let deep = Profile::Profundo.default_tasks();
@@ -2529,10 +2465,10 @@ mod tests {
         assert!(!requires_risk_confirmation(Profile::Estandar, &standard, false));
         assert!(requires_risk_confirmation(Profile::Profundo, &deep, false));
 
-        // En Estándar, activar T09 (DISM), T10 (WinSxS) o T11 (SFC/WMI) dispara confirmación
-        for risky_idx in [8usize, 9, 10] {
+        // En Estándar, activar T08 (DISM RO), T09 (SFC RO/WMI) o T10 (escáner personal) dispara confirmación
+        for adv_idx in [7usize, 8, 9] {
             let mut custom = standard;
-            custom[risky_idx] = true;
+            custom[adv_idx] = true;
             assert!(requires_risk_confirmation(Profile::Estandar, &custom, false));
             assert!(!requires_risk_confirmation(Profile::Estandar, &custom, true));
         }
@@ -2548,31 +2484,99 @@ mod tests {
 
         assert_eq!(
             resolve_maintenance_profile_label(Language::Es, Profile::Profundo, &deep_all),
-            ("Profundo".to_string(), false, 12)
+            ("Profundo".to_string(), false, 10)
         );
         assert_eq!(
             resolve_maintenance_profile_label(Language::En, Profile::Profundo, &deep_all),
-            ("Deep".to_string(), false, 12)
+            ("Deep".to_string(), false, 10)
         );
         assert_eq!(
             resolve_maintenance_profile_label(Language::Es, Profile::Estandar, &std_all),
-            ("Estándar".to_string(), false, 7)
+            ("Estándar".to_string(), false, 6)
         );
         assert_eq!(
             resolve_maintenance_profile_label(Language::En, Profile::Basico, &basic_all),
             ("Basic".to_string(), false, 2)
         );
 
-        // Solo T12 marcada bajo Profundo o Estándar -> jamás debe etiquetarse como "Profundo"/"Estándar"
-        let mut only_t12 = [false; 12];
-        only_t12[11] = true;
+        let mut only_t10 = [false; 10];
+        only_t10[9] = true;
         assert_eq!(
-            resolve_maintenance_profile_label(Language::Es, Profile::Profundo, &only_t12),
-            ("Personalizado (1/12)".to_string(), true, 1)
+            resolve_maintenance_profile_label(Language::Es, Profile::Profundo, &only_t10),
+            ("Personalizado (1/10)".to_string(), true, 1)
         );
         assert_eq!(
-            resolve_maintenance_profile_label(Language::En, Profile::Estandar, &only_t12),
-            ("Custom (1/12)".to_string(), true, 1)
+            resolve_maintenance_profile_label(Language::En, Profile::Estandar, &only_t10),
+            ("Custom (1/10)".to_string(), true, 1)
         );
+    }
+
+    #[test]
+    fn dism_and_sfc_parsers_reject_healthy_es_en_and_detect_real_corruption() {
+        // DISM sano en inglés y español jamás debe dar falso positivo
+        assert!(!dism_output_reports_corruption(
+            "Deployment Image Servicing and Management tool\nNo component store corruption detected.\nThe operation completed successfully."
+        ));
+        assert!(!dism_output_reports_corruption(
+            "Herramienta Administración y mantenimiento de imágenes de implementación\nNo se detectaron daños en el almacén de componentes.\nLa operación se completó correctamente."
+        ));
+        assert!(!dism_output_reports_corruption(
+            "No se detectó ningún daño en el almacén de componentes."
+        ));
+
+        // DISM realmente dañado/reparable sí dispara alerta
+        assert!(dism_output_reports_corruption(
+            "The component store is repairable.\nThe operation completed successfully."
+        ));
+        assert!(dism_output_reports_corruption(
+            "El almacén de componentes es reparable.\nLa operación se completó correctamente."
+        ));
+
+        // SFC sano en inglés y español jamás debe dar falso positivo
+        assert!(!sfc_output_reports_violations(
+            "Windows Resource Protection did not find any integrity violations."
+        ));
+        assert!(!sfc_output_reports_violations(
+            "Protección de recursos de Windows no encontró ninguna infracción de integridad."
+        ));
+        assert!(!sfc_output_reports_violations(
+            "Protección de recursos de Windows no encontró infracciones de integridad."
+        ));
+
+        // SFC con infracciones reales sí dispara alerta
+        assert!(sfc_output_reports_violations(
+            "Windows Resource Protection found integrity violations. Details are included in the CBS.Log."
+        ));
+        assert!(sfc_output_reports_violations(
+            "Protección de recursos de Windows encontró infracciones de integridad."
+        ));
+    }
+
+    #[test]
+    fn console_decoder_handles_utf16le_utf8_and_cp850_spanish_with_cr_progress() {
+        // 1. Stream UTF-16 LE con \r intermedios (como sfc.exe real en español)
+        let sfc_text =
+            "Comprobación 35% completada.\rComprobación 100% completada.\r\nProtección de recursos de Windows no encontró ninguna infracción de integridad.\r\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in sfc_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut chunks = Vec::new();
+        read_console_chunks(std::io::Cursor::new(utf16_bytes), |c| chunks.push(c));
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(parse_live_percent(&chunks[0]), Some(35.0));
+        assert_eq!(parse_live_percent(&chunks[1]), Some(100.0));
+        assert!(chunks[2].contains("encontró") && chunks[2].contains("infracción"));
+        assert!(!sfc_output_reports_violations(&chunks.join("\n")));
+
+        // 2. Stream OEM CP850 con acentos (como dism.exe en español: ó=0xA2, ñ=0xA4, é=0x82) y \r
+        let mut cp850 = Vec::new();
+        cp850.extend_from_slice(b"[=== 42.0% ===]\rNo se detectaron da\xA4os en el almac\x82n de componentes.\r\nLa operaci\xA2n se complet\xA2 correctamente.\r\n");
+        let mut dism_chunks = Vec::new();
+        read_console_chunks(std::io::Cursor::new(cp850), |c| dism_chunks.push(c));
+        assert_eq!(dism_chunks.len(), 3);
+        assert_eq!(parse_live_percent(&dism_chunks[0]), Some(42.0));
+        assert!(dism_chunks[1].contains("daños") && dism_chunks[1].contains("almacén"));
+        assert!(!dism_output_reports_corruption(&dism_chunks.join("\n")));
     }
 }

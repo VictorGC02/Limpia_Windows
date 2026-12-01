@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
+use crate::core::adaptive::AdaptiveStateSummary;
 use crate::hardware::VolumeSpaceInfo;
 use crate::i18n::{
     health_reason_corrupt_files, health_reason_cpu_temp_crit, health_reason_cpu_temp_high,
@@ -22,9 +23,11 @@ use crate::i18n::{
 use crate::APP_VERSION;
 
 pub const METRICS_SCHEMA_VERSION: u32 = 2;
+pub const TASK_CATALOG_VERSION: u32 = 3;
 pub const INTEGRITY_SCANNER_VERSION: u32 = 2;
 pub const MAX_PERSISTED_CORRUPT_PATHS: usize = 25;
 pub const MAX_REG_BACKUPS_KEEP: usize = 3;
+pub const MAX_REPORT_LOGS_KEEP: usize = 20;
 pub const MIN_STORED_STAGE_SEC: f64 = 0.05;
 pub const MAX_ETA_RECENT_RUNS: usize = 10;
 
@@ -53,6 +56,10 @@ impl ThemeMode {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -60,8 +67,17 @@ pub struct AppSettings {
     pub language: LanguagePreference,
     pub notify_on_complete: bool,
     pub pawnio_prompt_dismissed: bool,
-    /// Exclusiones adicionales opcionales para el escáner personal T12 (nombre de carpeta o subruta).
+    /// Exclusiones adicionales opcionales para el escáner personal T10 (nombre de carpeta o subruta).
     pub integrity_exclude_dirs: Vec<String>,
+    /// Comprobar actualizaciones oficiales en GitHub al iniciar (con cooldown de 6 h).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Versión omitida explícitamente por el usuario ("Omitir esta versión").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
+    /// Última marca temporal UNIX (segundos) en que se consultó GitHub Releases.
+    #[serde(default)]
+    pub last_update_check_epoch: u64,
 }
 
 impl Default for AppSettings {
@@ -72,6 +88,9 @@ impl Default for AppSettings {
             notify_on_complete: true,
             pawnio_prompt_dismissed: false,
             integrity_exclude_dirs: Vec::new(),
+            auto_check_updates: true,
+            skipped_update_version: None,
+            last_update_check_epoch: 0,
         }
     }
 }
@@ -145,14 +164,15 @@ pub enum ActionGuideId {
     FirewallInactive,
     CorruptFiles,
     LastRunErrors,
-    OperationalSoftwareDistribution,
     OperationalRecycleBin,
     OperationalDns,
     OperationalTrim,
     OperationalRegBackup,
     OperationalDriveQuery,
+    OperationalDism,
     OperationalSfc,
     OperationalWmi,
+    OperationalWindowsUpdateGuard,
     OperationalAdminRequired,
 }
 
@@ -160,31 +180,42 @@ pub enum ActionGuideId {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OperationalWarnCode {
     #[default]
-    T05SoftwareDistributionLocked,
     T04RecycleBinWarn,
     T04DnsFlushWarn,
-    T06TrimWarn,
-    T07RegBackupWarn,
-    T08DriveQueryWarn,
-    T11SfcWarn,
-    T11WmiWarn,
+    #[serde(alias = "T06_TRIM_WARN")]
+    T05TrimWarn,
+    #[serde(alias = "T07_REG_BACKUP_WARN")]
+    T06RegBackupWarn,
+    #[serde(alias = "T08_DRIVE_QUERY_WARN")]
+    T07DriveQueryWarn,
+    T08DismWarn,
+    #[serde(alias = "T11_SFC_WARN")]
+    T09SfcWarn,
+    #[serde(alias = "T11_WMI_WARN")]
+    T09WmiWarn,
+    WindowsUpdateActiveSkipped,
     AdminRequiredSkipped,
+    #[serde(other)]
+    LegacyObsolete,
 }
 
 impl OperationalWarnCode {
     pub const fn guide_id(self) -> ActionGuideId {
         match self {
-            OperationalWarnCode::T05SoftwareDistributionLocked => {
-                ActionGuideId::OperationalSoftwareDistribution
-            }
             OperationalWarnCode::T04RecycleBinWarn => ActionGuideId::OperationalRecycleBin,
             OperationalWarnCode::T04DnsFlushWarn => ActionGuideId::OperationalDns,
-            OperationalWarnCode::T06TrimWarn => ActionGuideId::OperationalTrim,
-            OperationalWarnCode::T07RegBackupWarn => ActionGuideId::OperationalRegBackup,
-            OperationalWarnCode::T08DriveQueryWarn => ActionGuideId::OperationalDriveQuery,
-            OperationalWarnCode::T11SfcWarn => ActionGuideId::OperationalSfc,
-            OperationalWarnCode::T11WmiWarn => ActionGuideId::OperationalWmi,
-            OperationalWarnCode::AdminRequiredSkipped => ActionGuideId::OperationalAdminRequired,
+            OperationalWarnCode::T05TrimWarn => ActionGuideId::OperationalTrim,
+            OperationalWarnCode::T06RegBackupWarn => ActionGuideId::OperationalRegBackup,
+            OperationalWarnCode::T07DriveQueryWarn => ActionGuideId::OperationalDriveQuery,
+            OperationalWarnCode::T08DismWarn => ActionGuideId::OperationalDism,
+            OperationalWarnCode::T09SfcWarn => ActionGuideId::OperationalSfc,
+            OperationalWarnCode::T09WmiWarn => ActionGuideId::OperationalWmi,
+            OperationalWarnCode::WindowsUpdateActiveSkipped => {
+                ActionGuideId::OperationalWindowsUpdateGuard
+            }
+            OperationalWarnCode::AdminRequiredSkipped | OperationalWarnCode::LegacyObsolete => {
+                ActionGuideId::OperationalAdminRequired
+            }
         }
     }
 }
@@ -418,34 +449,35 @@ fn detect_portable_root(exe_dir: &Path) -> PathBuf {
     exe_dir.to_path_buf()
 }
 
-/// Pesos iniciales calibrados (segundos) para Limpia Windows v1.1.0 (equipos SSD/NVMe modernos):
-/// - Básico (`T01`, `T02`, `RPT`): ~2.3 s
-/// - Estándar (`T01..T06`, `T08`, `RPT`): ~17.3 s
-/// - Profundo (`T01..T12`, `RPT`): ~396.8 s
+/// Pesos iniciales calibrados (segundos) para Limpia Windows v1.3.0 (catálogo seguro de 10 tareas):
+/// - Básico (`T01`, `T02`, `RPT`): ~2.15 s
+/// - Estándar (`T01..T05`, `T07`, `RPT`): ~11.65 s
+/// - Profundo (`T01..T10`, `RPT`): ~59.75 s (DISM/SFC en solo lectura, sin tocar Windows Update)
 pub fn default_task_durations() -> HashMap<String, f64> {
     let entries = [
-        ("T01", 0.8),
-        ("T02", 1.0),
-        ("T03", 1.2),
-        ("T04", 0.8),
-        ("T05", 2.5),
-        ("T06", 8.0),
-        ("T07", 1.5),
-        ("T08", 2.5),
-        ("T09", 240.0),
-        ("T10", 35.0),
-        ("T11", 95.0),
-        ("T12", 8.0),
-        ("RPT", 0.5),
-        ("OPT01", 0.4),
-        ("OPT02", 0.8),
-        ("OPT03", 0.5),
-        ("OPT04", 0.4),
+        ("T01", 1.2),
+        ("T02", 0.8),
+        ("T03", 1.0),
+        ("T04", 1.2),
+        ("T05", 6.5),
+        ("T06", 0.6),
+        ("T07", 0.8),
+        ("T08", 18.0),
+        ("T09", 25.0),
+        ("T10", 4.5),
+        ("RPT", 0.15),
     ];
     entries
         .iter()
         .map(|(k, v)| ((*k).to_string(), *v))
         .collect()
+}
+
+fn is_valid_v130_task_key(key: &str) -> bool {
+    matches!(
+        key,
+        "T01" | "T02" | "T03" | "T04" | "T05" | "T06" | "T07" | "T08" | "T09" | "T10" | "RPT"
+    )
 }
 
 const fn default_legacy_schema_version() -> u32 {
@@ -457,6 +489,8 @@ const fn default_legacy_schema_version() -> u32 {
 pub struct SystemMetrics {
     #[serde(default = "default_legacy_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub task_catalog_version: u32,
     pub app_version: String,
     pub last_updated: String,
     // Campos planos conservados para retrocompatibilidad 1.0.x
@@ -489,12 +523,15 @@ pub struct SystemMetrics {
     #[serde(default)]
     pub stability_diagnostics: StabilityDiagnostics,
     pub eta_metrics: EtaCalibrationMetrics,
+    #[serde(default)]
+    pub adaptive_state: AdaptiveStateSummary,
 }
 
 impl Default for SystemMetrics {
     fn default() -> Self {
         Self {
             schema_version: METRICS_SCHEMA_VERSION,
+            task_catalog_version: TASK_CATALOG_VERSION,
             app_version: APP_VERSION.to_string(),
             last_updated: current_timestamp_iso(),
             ssd_health_pct: -1,
@@ -527,6 +564,7 @@ impl Default for SystemMetrics {
                 ..StabilityDiagnostics::default()
             },
             eta_metrics: EtaCalibrationMetrics::default(),
+            adaptive_state: AdaptiveStateSummary::default(),
         }
     }
 }
@@ -1088,20 +1126,71 @@ fn is_legacy_file_rename_reason(reason: &str) -> bool {
         || low.contains("pendingfilerenameoperations")
 }
 
-/// Migra cualquier JSON `1.0.x` o `0.x` al esquema v2 sin arrastrar falsos positivos heredados.
+/// Migra cualquier JSON `1.1.x`, `1.0.x` o `0.x` al esquema actual (`taskCatalogVersion = 3`)
+/// sin arrastrar falsos positivos heredados ni claves obsoletas (`OPT*`, antiguo `T05`/`T10`).
 fn migrate_loaded_metrics(mut parsed: SystemMetrics) -> SystemMetrics {
     let is_legacy_pre_100 = parsed.app_version.starts_with("0.");
     let is_legacy_v1 = parsed.schema_version < METRICS_SCHEMA_VERSION;
+    let needs_catalog_v3 = parsed.task_catalog_version < TASK_CATALOG_VERSION;
 
     let mut merged_ema = default_task_durations();
     if !is_legacy_pre_100 {
-        for (k, v) in &parsed.task_durations_ema {
-            if (MIN_STORED_STAGE_SEC..=7200.0).contains(v) && v.is_finite() {
-                merged_ema.insert(k.clone(), (*v * 100.0).round() / 100.0);
+        if needs_catalog_v3 {
+            // Reasignar catálogo 1.1.x (12 tareas) -> v1.3.0 (10 tareas seguras):
+            // T01..T04 intactas, T06->T05 (TRIM), T07->T06 (Reg), T08->T07 (NTFS/FW), T12->T10 (Integridad), RPT->RPT.
+            // Se descartan antiguo T05 (SoftwareDistribution), T10 (WinSxS) y OPT01..OPT04;
+            // T08/T09 arrancan con sus nuevos priors rápidos de solo lectura (18 s / 25 s).
+            let remap = [
+                ("T01", "T01"),
+                ("T02", "T02"),
+                ("T03", "T03"),
+                ("T04", "T04"),
+                ("T06", "T05"),
+                ("T07", "T06"),
+                ("T08", "T07"),
+                ("T12", "T10"),
+                ("RPT", "RPT"),
+            ];
+            for (old_k, new_k) in remap {
+                if let Some(v) = parsed.task_durations_ema.get(old_k) {
+                    if (MIN_STORED_STAGE_SEC..=7200.0).contains(v) && v.is_finite() {
+                        merged_ema.insert(new_k.to_string(), (*v * 100.0).round() / 100.0);
+                    }
+                }
             }
+            let mut new_per_task = HashMap::new();
+            for (old_k, new_k) in remap {
+                if let Some(st) = parsed.eta_metrics.per_task.get(old_k) {
+                    new_per_task.insert(new_k.to_string(), st.clone());
+                }
+            }
+            parsed.eta_metrics.per_task = new_per_task;
+            parsed.task_catalog_version = TASK_CATALOG_VERSION;
+        } else {
+            for (k, v) in &parsed.task_durations_ema {
+                if is_valid_v130_task_key(k)
+                    && (MIN_STORED_STAGE_SEC..=7200.0).contains(v)
+                    && v.is_finite()
+                {
+                    merged_ema.insert(k.clone(), (*v * 100.0).round() / 100.0);
+                }
+            }
+            parsed
+                .eta_metrics
+                .per_task
+                .retain(|k, _| is_valid_v130_task_key(k));
         }
+    } else {
+        parsed.eta_metrics.per_task.clear();
+        parsed.task_catalog_version = TASK_CATALOG_VERSION;
     }
     parsed.task_durations_ema = merged_ema;
+
+    // Filtrar avisos operativos obsoletos (p. ej. antiguo T05_SOFTWARE_DISTRIBUTION_LOCKED)
+    parsed
+        .stability_diagnostics
+        .last_run_operational_warnings
+        .retain(|w| w.code != OperationalWarnCode::LegacyObsolete);
 
     if is_legacy_v1 {
         // 1. Separar falsos reinicios pendientes heredados de PendingFileRenameOperations
@@ -1352,8 +1441,59 @@ pub fn deduplicate_and_rotate_reg_backup(
 fn is_protected_core_file(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "system_metrics.json" | "settings.json" | "diario_cambios.json"
+        "system_metrics.json"
+            | "settings.json"
+            | "diario_cambios.json"
+            | "adaptive_telemetry.ndjson"
+            | "adaptive_model.json"
     )
+}
+
+/// Retención automática de informes `Informe_*.log` en `./logs` (Fase 2):
+/// conserva los últimos `max_keep` (20) informes más recientes manteniendo intactos
+/// los archivos núcleo (`adaptive_telemetry.ndjson`, `adaptive_model.json`, `system_metrics.json`,
+/// `settings.json`, `Diario_Cambios.json`) y la rotación de hasta 3 `.reg`.
+pub fn prune_old_report_logs(logs_dir: &Path, max_keep: usize) -> usize {
+    if !logs_dir.is_dir() || max_keep == 0 {
+        return 0;
+    }
+    let mut reports: Vec<(PathBuf, SystemTime, String)> = Vec::new();
+    let Ok(rd) = fs::read_dir(logs_dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        if is_protected_core_file(&low) {
+            continue;
+        }
+        if low.starts_with("informe_") && low.ends_with(".log") {
+            let name_owned = name.to_string();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            reports.push((p, mtime, name_owned));
+        }
+    }
+    if reports.len() <= max_keep {
+        return 0;
+    }
+    reports.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let mut removed = 0usize;
+    for (old_path, _, _) in reports.into_iter().skip(max_keep) {
+        if fs::remove_file(&old_path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Motor inteligente de purga de artefactos en `./logs` (compatible con informes en ES y EN).
@@ -1577,9 +1717,9 @@ mod tests {
         m.stability_diagnostics
             .last_run_operational_warnings
             .push(OperationalWarningRecord {
-                code: OperationalWarnCode::T05SoftwareDistributionLocked,
-                stage: "T05".to_string(),
-                detail: "SoftwareDistribution en uso".to_string(),
+                code: OperationalWarnCode::WindowsUpdateActiveSkipped,
+                stage: "T08".to_string(),
+                detail: "TrustedInstaller activo".to_string(),
             });
 
         let a_es = evaluate_system_health(&m, Language::Es);
@@ -1944,7 +2084,7 @@ mod tests {
         loaded.thermal.gpu_temp_c = Some(41);
         loaded.thermal.gpu_temp_source = Some("NVML".to_string());
         loaded.eta_metrics.per_task.insert(
-            "OPT01".to_string(),
+            "T01".to_string(),
             TaskEtaStats {
                 ema_sec: 0.22,
                 sample_count: 3,
@@ -1955,12 +2095,12 @@ mod tests {
         loaded.eta_metrics.record_run(EtaRunRecord {
             timestamp: "2026-11-28T12:30:00".to_string(),
             profile: "Estándar".to_string(),
-            selected_tasks: Some(7),
-            total_profile_tasks: Some(12),
-            eta_initial_sec: 16.5,
-            actual_sec: 14.8,
-            abs_error_sec: 1.7,
-            rel_error_pct: 11.5,
+            selected_tasks: Some(6),
+            total_profile_tasks: Some(10),
+            eta_initial_sec: 11.5,
+            actual_sec: 10.8,
+            abs_error_sec: 0.7,
+            rel_error_pct: 6.1,
         });
 
         save_metrics(&file, &mut loaded, Language::Es).unwrap();
@@ -1977,8 +2117,90 @@ mod tests {
         assert_eq!(reloaded.thermal.gpu_temp_c, Some(41));
         assert_eq!(reloaded.thermal.cpu_temp_c, Some(46));
         assert_eq!(reloaded.thermal.ram_dimms_temp_c, vec![36, 38]);
-        assert_eq!(reloaded.eta_metrics.per_task["OPT01"].sample_count, 3);
+        assert_eq!(reloaded.eta_metrics.per_task["T01"].sample_count, 3);
         assert_eq!(reloaded.eta_metrics.recent_runs.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v114_json_pruning_opt_keys_and_remapping_safe_task_catalog_v3() {
+        let dir = std::env::temp_dir().join("limpia_win_test_v130_catalog_migrate");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("system_metrics.json");
+
+        let v114_json = r#"{
+            "schemaVersion": 2,
+            "appVersion": "1.1.4",
+            "ssdHealthPct": 99,
+            "systemDriveFreePct": 45,
+            "taskDurationsEma": {
+                "T01": 0.45,
+                "T02": 0.62,
+                "T05": 3.50,
+                "T06": 12.40,
+                "T07": 0.55,
+                "T08": 1.10,
+                "T09": 448.0,
+                "T10": 35.0,
+                "T11": 112.0,
+                "T12": 6.25,
+                "OPT01": 0.30,
+                "OPT02": 0.60,
+                "OPT03": 0.40,
+                "OPT04": 0.25,
+                "RPT": 0.20
+            },
+            "stabilityDiagnostics": {
+                "integrityScannerVersion": 2,
+                "lastRunOperationalWarnings": [
+                    { "code": "T05_SOFTWARE_DISTRIBUTION_LOCKED", "stage": "T05", "detail": "locked" },
+                    { "code": "T06_TRIM_WARN", "stage": "T06", "detail": "trim" }
+                ]
+            },
+            "etaMetrics": {
+                "perTask": {
+                    "T06": { "emaSec": 12.4, "sampleCount": 4, "lastActualSec": 11.9, "relErrorEwma": 0.1 },
+                    "OPT01": { "emaSec": 0.3, "sampleCount": 2, "lastActualSec": 0.25, "relErrorEwma": 0.1 }
+                }
+            }
+        }"#;
+        fs::write(&file, v114_json).unwrap();
+
+        let loaded = load_metrics(&file, Language::Es);
+        assert_eq!(loaded.task_catalog_version, TASK_CATALOG_VERSION);
+        assert!(!loaded.task_durations_ema.keys().any(|k| k.starts_with("OPT")));
+        assert!(!loaded.eta_metrics.per_task.keys().any(|k| k.starts_with("OPT")));
+        assert!(!loaded.task_durations_ema.contains_key("T11"));
+        assert!(!loaded.task_durations_ema.contains_key("T12"));
+        assert!((loaded.task_durations_ema["T05"] - 12.40).abs() < 0.01);
+        assert!((loaded.task_durations_ema["T10"] - 6.25).abs() < 0.01);
+        assert!(loaded.task_durations_ema["T08"] <= 20.0);
+        assert!(loaded.task_durations_ema["T09"] <= 30.0);
+        assert_eq!(loaded.eta_metrics.per_task["T05"].sample_count, 4);
+        assert_eq!(
+            loaded.stability_diagnostics.last_run_operational_warnings.len(),
+            1
+        );
+        assert_eq!(
+            loaded.stability_diagnostics.last_run_operational_warnings[0].code,
+            OperationalWarnCode::T05TrimWarn
+        );
+
+        fs::write(dir.join("adaptive_telemetry.ndjson"), "{}\n").unwrap();
+        fs::write(dir.join("adaptive_model.json"), "{}").unwrap();
+        for i in 1..=25 {
+            fs::write(
+                dir.join(format!("Informe_20261201_1000{i:02}.log")),
+                format!("report {i}"),
+            )
+            .unwrap();
+        }
+        let pruned = prune_old_report_logs(&dir, MAX_REPORT_LOGS_KEEP);
+        assert_eq!(pruned, 5);
+        assert!(dir.join("adaptive_telemetry.ndjson").exists());
+        assert!(dir.join("adaptive_model.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2244,5 +2466,33 @@ mod tests {
         assert!(!fin1.exists(), "Oldest .reg backup should have been rotated out");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_v130_and_v131_json_loads_with_updater_defaults_and_roundtrips() {
+        let legacy_json = r#"{
+            "themeMode": "dark",
+            "language": "es",
+            "notifyOnComplete": true,
+            "pawnioPromptDismissed": true,
+            "integrityExcludeDirs": ["node_modules"]
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.auto_check_updates, "autoCheckUpdates must default to true");
+        assert!(parsed.skipped_update_version.is_none());
+        assert_eq!(parsed.last_update_check_epoch, 0);
+
+        let mut updated = parsed;
+        updated.auto_check_updates = false;
+        updated.skipped_update_version = Some("1.4.0".to_string());
+        updated.last_update_check_epoch = 1_800_000_000;
+        let serialized = serde_json::to_string(&updated).unwrap();
+        assert!(serialized.contains("\"autoCheckUpdates\":false"));
+        assert!(serialized.contains("\"skippedUpdateVersion\":\"1.4.0\""));
+        assert!(serialized.contains("\"lastUpdateCheckEpoch\":1800000000"));
+        let roundtrip: AppSettings = serde_json::from_str(&serialized).unwrap();
+        assert!(!roundtrip.auto_check_updates);
+        assert_eq!(roundtrip.skipped_update_version.as_deref(), Some("1.4.0"));
+        assert_eq!(roundtrip.last_update_check_epoch, 1_800_000_000);
     }
 }

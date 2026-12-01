@@ -1,0 +1,43 @@
+# Changelog — Limpia Windows
+
+Todas las novedades relevantes de **Limpia Windows** se documentan en este archivo.
+
+---
+
+## v1.3.2 — Release oficial (2026-12-02)
+
+### Novedades principales
+- **Comprobador nativo de actualizaciones (GitHub Releases):**
+  - Consulta de forma 100 % asíncrona la última release oficial publicada en GitHub sin bloquear el arranque ni el uso de la aplicación.
+  - **Ventana «Actualización disponible»:** muestra la insignia de versión (`v1.3.2 → vX.Y.Z`), extracto legible con desplazamiento propio de las notas de versión y acciones **`Descargar en GitHub`**, **`Más tarde`** (mantiene un punto discreto junto a `⚙`) y **`Omitir esta versión`**.
+  - **Controles en Opciones (`⚙`):** nuevo interruptor **`Buscar actualizaciones al iniciar`** (activado por defecto con *cooldown* de 6 horas) y botón manual **`Buscar actualizaciones`** con estado en vivo.
+  - Validación estricta de la URL oficial del repositorio antes de abrir el navegador predeterminado.
+
+### Interfaz y experiencia de uso
+- **Reordenación natural de sensores:** intercambiadas las tarjetas **GPU** y **DISCO** para mostrar `CPU · RAM · GPU · DISCO · SALUD DEL DISCO` (con **DISCO** directamente junto a **SALUD DEL DISCO**).
+- **Información de perfil siempre al lado:** la tarjeta de alcance de cada perfil (`Básico`, `Estándar`, `Profundo`) se posiciona estrictamente a la derecha del selector y del desplegable abierto con ajuste multilínea automático, evitando cualquier solapamiento o recorte en todos los tamaños de ventana.
+- **Marca oficial unificada:** retirada la denominación anterior en títulos y documentación oficial, consolidando el proyecto como **Limpia Windows** (Release oficial estable).
+
+### Fiabilidad y correcciones
+- **Decodificación exacta de `DISM /ScanHealth` y `sfc /verifyonly` (ES/EN):** soporte nativo para flujos UTF-16 LE, páginas OEM y avances en vivo con retorno de carro (`\r`), eliminando falsos positivos en equipos sanos.
+- **Endurecimiento del motor adaptativo y ETA:** el escáner personal `T10` respeta el límite de hilos recomendado en modo defensivo, las estimaciones previas se refrescan al iniciar cada trabajo, se actualiza el baseline de archivos bloqueados y se protegen todos los cálculos contra valores no finitos.
+- **Bandeja del sistema más limpia:** actualizaciones de tooltip puras sin recargas redundantes del icono y refresco inmediato del ETA al cambiar de etapa en segundo plano.
+
+---
+
+## v1.3.0 (2026-12-01)
+
+- **Catálogo seguro de 10 tareas (`T01..T10`) que protege Windows Update:** retiradas todas las tareas que detenían servicios de actualización, borraban `SoftwareDistribution` o `DeliveryOptimization`, modificaban `WinSxS` o reiniciaban Winsock/contadores. `DISM` y `SFC` ejecutan exclusivamente en solo lectura con guardia automática si hay actualizaciones o reinicios pendientes.
+- **Modo segundo plano real en la bandeja del sistema:** oculta la ventana de la barra de tareas y de `Alt+Tab` con progreso vivo en el icono, menú contextual nativo (`Abrir / Restaurar`, `Salir`), notificación de finalización y consumo `0 FPS` oculta.
+- **Motor adaptativo silencioso local (`logs/`):** analiza en `< 15 ms` historial, informes, eventos del sistema, temperaturas y salud para ajustar concurrencia, evitar subrutas crónicamente bloqueadas y activar modo defensivo de bajo impacto automáticamente.
+- **Cuenta atrás ETA estrictamente no creciente:** estimador **ChronoFlow v5** para que los perfiles cortos (`Básico` y `Estándar`) nunca incrementen el tiempo restante a mitad de ejecución.
+- **Interfaz simplificada:** retirada `Optimización General` y eliminada la temperatura SSD duplicada (mostrada únicamente en **Salud del disco**).
+- **Limpiador de archivos endurecido:** soporte de rutas largas (`> 260` caracteres), limpieza controlada de temporales de solo lectura, poda segura de carpetas vacías y bloqueo de enlaces simbólicos por archivo.
+
+---
+
+## v1.1.4
+
+- Escáner paralelo de integridad personal v2 sin falsos positivos sobre UTF-16, JSONC/NDJSON ni carpetas de desarrollo.
+- Deduplicación byte a byte y rotación automática de hasta 3 respaldos `.reg` y purga inteligente de logs.
+- Refresco manual (`↻`) completo con revalidación en vivo de archivos persistidos y reinicio limpio del estado visual post-ejecución.

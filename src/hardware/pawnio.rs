@@ -895,7 +895,9 @@ impl Drop for WinHttpHandle {
 }
 
 fn download_https_winhttp(host: &str, path: &str, dest: &Path) -> Result<(), String> {
-    let ua_w: Vec<u16> = "LimpiaWindows/1.1.0\0".encode_utf16().collect();
+    let ua_w: Vec<u16> = format!("LimpiaWindows/{}\0", crate::APP_VERSION)
+        .encode_utf16()
+        .collect();
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             PCWSTR(ua_w.as_ptr()),

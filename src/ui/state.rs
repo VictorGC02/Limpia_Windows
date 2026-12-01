@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -6,6 +7,8 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::changelog::{load_embedded_changelog, ChangelogDoc};
+use crate::core::adaptive::{predict_task_durations_from_disk, AdaptiveLiveContext};
+use crate::core::updater::{UpdateCheckResult, UpdateReleaseInfo};
 use crate::core::{LogLevel, Profile, WorkerEvent, TASK_KEYS};
 use crate::eta::ChronoFlowEtaEngine;
 use crate::hardware::{
@@ -202,7 +205,6 @@ pub fn should_show_safe_close_notice(run_state: RunVisualState) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingAction {
     Maintenance,
-    GeneralOpt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +213,17 @@ pub enum ScrollKind {
     Log,
     Changelog,
     Flyout,
+    UpdateNotes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateCheckUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,17 +343,94 @@ impl SessionHwAccumulator {
     }
 }
 
+/// Huella visual compacta para evitar repintados redundantes en reposo (0 FPS reales en idle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VisualTelemetryDigest {
+    pub cpu_pct: i16,
+    pub ram_pct: i16,
+    pub ram_used_tenths: i32,
+    pub disk_pct: i16,
+    pub gpu_pct: i16,
+    pub cpu_temp: i16,
+    pub ram_temp: i16,
+    pub ram_dimms_hash: u32,
+    pub gpu_temp: i16,
+    pub ssd_temp: i16,
+    pub ssd_health: i16,
+    pub alerts_bits: u8,
+    pub health_score: u8,
+}
+
+impl VisualTelemetryDigest {
+    pub fn from_state(state: &AppState) -> Self {
+        let t = &state.telemetry;
+        let alerts_bits = u8::from(state.has_cpu_temp_alert())
+            | (u8::from(state.has_ram_temp_alert()) << 1)
+            | (u8::from(state.has_gpu_temp_alert()) << 2)
+            | (u8::from(state.has_ssd_alert()) << 3)
+            | (u8::from(t.pawnio_available) << 4);
+        let ram_dimms_hash = if state.specs_expanded {
+            t.ram_dimms_temp_c
+                .iter()
+                .fold(2166136261u32, |h, &c| (h ^ (c as u32)).wrapping_mul(16777619))
+        } else {
+            0
+        };
+        Self {
+            cpu_pct: t.cpu_pct.map(|v| v.round() as i16).unwrap_or(-1),
+            ram_pct: t.ram_pct.map(|v| v.round() as i16).unwrap_or(-1),
+            ram_used_tenths: (t.ram_used_gb * 10.0).round() as i32,
+            disk_pct: t.disk_active_pct.map(|v| v.round() as i16).unwrap_or(-1),
+            gpu_pct: t.gpu_usage_pct.map(|v| v.round() as i16).unwrap_or(-1),
+            cpu_temp: t.cpu_temp_c.map(|v| v as i16).unwrap_or(-1),
+            ram_temp: t.ram_temp_avg_c.map(|v| v as i16).unwrap_or(-1),
+            ram_dimms_hash,
+            gpu_temp: t.gpu_temp_c.map(|v| v as i16).unwrap_or(-1),
+            ssd_temp: t.ssd_temp_c.map(|v| v as i16).unwrap_or(-1),
+            ssd_health: t.ssd_health_pct.map(i16::from).unwrap_or(-1),
+            alerts_bits,
+            health_score: state.health_score,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub ts: String,
     pub level: LogLevel,
     pub message: LogMessage,
+    cached_line: RefCell<Option<(Language, String)>>,
 }
 
 impl LogEntry {
+    pub fn new(ts: String, level: LogLevel, message: LogMessage) -> Self {
+        Self {
+            ts,
+            level,
+            message,
+            cached_line: RefCell::new(None),
+        }
+    }
+
+    /// Formatea y cachea por idioma para evitar asignaciones `String` en cada frame de 240 Hz.
+    pub fn with_formatted_line<R>(&self, lang: Language, f: impl FnOnce(&str) -> R) -> R {
+        let needs_rebuild = match self.cached_line.borrow().as_ref() {
+            Some((cached_lang, _)) => *cached_lang != lang,
+            None => true,
+        };
+        if needs_rebuild {
+            let tag = log_level_tag(lang, self.level);
+            let formatted = format!("[{}] [{}] {}", self.ts, tag, self.message.render(lang));
+            *self.cached_line.borrow_mut() = Some((lang, formatted));
+        }
+        let guard = self.cached_line.borrow();
+        let text = guard.as_ref().map(|(_, s)| s.as_str()).unwrap_or("");
+        f(text)
+    }
+
+    #[cfg(test)]
     pub fn format_line(&self, lang: Language) -> String {
-        let tag = log_level_tag(lang, self.level);
-        format!("[{}] [{}] {}", self.ts, tag, self.message.render(lang))
+        self.with_formatted_line(lang, str::to_string)
     }
 }
 
@@ -390,7 +480,6 @@ pub enum HitId {
     // Profile & Tasks
     ProfileDropdown,
     ProfileOption(usize),
-    BtnOptimize,
     ToggleTasks,
     TaskCheck(usize),
     // Log & operational warnings
@@ -422,6 +511,8 @@ pub enum HitId {
     OptLangEs,
     OptLangEn,
     OptNotifyDone,
+    OptAutoCheckUpdates,
+    OptCheckUpdates,
     OptOpenLogs,
     OptPurgeLogs,
     OptExportDiag,
@@ -446,6 +537,15 @@ pub enum HitId {
     PawnIoInstall,
     PawnIoLater,
     PawnIoDismissChk,
+    // Update Available Modal
+    UpdateCardBody,
+    UpdateScrim,
+    UpdateClose,
+    UpdateDownload,
+    UpdateLater,
+    UpdateSkip,
+    UpdateScrollThumb,
+    UpdateScrollTrack,
 }
 
 pub struct AppState {
@@ -462,7 +562,7 @@ pub struct AppState {
     pub changelog: ChangelogDoc,
 
     pub profile: Profile,
-    pub tasks: [bool; 12],
+    pub tasks: [bool; 10],
 
     // Paneles desplegables, flyouts `⋮` y modales
     pub specs_expanded: bool,
@@ -478,6 +578,11 @@ pub struct AppState {
     pub pawnio_modal_open: bool,
     pub pawnio_install_busy: bool,
     pub pawnio_modal_status: Option<PawnIoModalStatus>,
+    pub update_modal_open: bool,
+    pub update_available: Option<UpdateReleaseInfo>,
+    pub update_check_status: UpdateCheckUiStatus,
+    pub update_badge_pending: bool,
+    pub pending_update_popup_on_restore: bool,
 
     // Animaciones 240 Hz: Fluent 2 Motion asimétricas en submenús desplegables y flyouts
     pub specs_tr: FlyoutTransition,
@@ -491,12 +596,13 @@ pub struct AppState {
     pub changelog_tr: FlyoutTransition,
     pub confirm_tr: FlyoutTransition,
     pub pawnio_tr: FlyoutTransition,
+    pub update_tr: FlyoutTransition,
     pub state_tooltip_anim: f32,
     pub profile_tooltip_anim: f32,
     pub tooltip_profile_preview: Profile,
     pub hover_anim: HashMap<HitId, f32>,
     pub press_anim: HashMap<HitId, f32>,
-    pub task_check_anim: [f32; 12],
+    pub task_check_anim: [f32; 10],
 
     // Transiciones suaves de color en barra inferior, barra de progreso y pastilla de estado
     pub status_bg_color: D2D1_COLOR_F,
@@ -513,9 +619,12 @@ pub struct AppState {
     pub dev_error_test: bool,
     pub dev_sim_no_pawnio: bool,
 
-    // Telemetría 4 Hz, acumulador de sesión y barras con amortiguación crítica a 240 Hz
+    // Telemetría 1 Hz, acumulador de sesión, huella visual idle y barras con amortiguación crítica a 240 Hz
     pub telemetry: LiveTelemetry,
     pub session_hw: SessionHwAccumulator,
+    pub last_visual_digest: VisualTelemetryDigest,
+    pub last_elapsed_whole_sec: Option<u64>,
+    pub adaptive_predicted_durations: HashMap<String, f64>,
     pub specs: SystemSpecs,
     pub primary_ssd: Option<DiskSmartSummary>,
     pub cpu_spring: SpringValue,
@@ -572,6 +681,9 @@ pub struct AppState {
     pub flyout_scroll_y: f32,
     pub flyout_scroll_target: f32,
     pub flyout_max_scroll: f32,
+    pub update_scroll_y: f32,
+    pub update_scroll_target: f32,
+    pub update_max_scroll: f32,
     pub page_scroll_y: f32,
     pub page_scroll_target: f32,
     pub page_max_scroll: f32,
@@ -594,6 +706,7 @@ pub struct AppState {
     pub telemetry_stop: Option<Arc<AtomicBool>>,
     pub window_minimized: Option<Arc<AtomicBool>>,
     pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
+    pub update_rx: Option<Receiver<UpdateCheckResult>>,
 }
 
 impl AppState {
@@ -630,10 +743,15 @@ impl AppState {
 
         let profile = Profile::Estandar;
         let tasks = profile.default_tasks();
-        let mut task_check_anim = [0.0_f32; 12];
-        for i in 0..12 {
+        let mut task_check_anim = [0.0_f32; 10];
+        for i in 0..10 {
             task_check_anim[i] = if tasks[i] { 1.0 } else { 0.0 };
         }
+        let adaptive_predicted_durations = predict_task_durations_from_disk(
+            &paths.logs_dir,
+            &metrics,
+            &AdaptiveLiveContext::default(),
+        );
 
         let (pill_bg, pill_fg, pill_bd) = target_pill_colors(&palette, assessment.state);
         let env_sim_no_pawnio = is_pawnio_simulated_absent(false);
@@ -665,6 +783,11 @@ impl AppState {
             pawnio_modal_open: false,
             pawnio_install_busy: false,
             pawnio_modal_status: None,
+            update_modal_open: false,
+            update_available: None,
+            update_check_status: UpdateCheckUiStatus::Idle,
+            update_badge_pending: false,
+            pending_update_popup_on_restore: false,
             specs_tr: FlyoutTransition::default(),
             tasks_tr: FlyoutTransition::default(),
             log_tr: FlyoutTransition::default(),
@@ -676,6 +799,7 @@ impl AppState {
             changelog_tr: FlyoutTransition::default(),
             confirm_tr: FlyoutTransition::default(),
             pawnio_tr: FlyoutTransition::default(),
+            update_tr: FlyoutTransition::default(),
             state_tooltip_anim: 0.0,
             profile_tooltip_anim: 0.0,
             tooltip_profile_preview: profile,
@@ -695,6 +819,9 @@ impl AppState {
             dev_sim_no_pawnio: env_sim_no_pawnio,
             telemetry,
             session_hw: SessionHwAccumulator::default(),
+            last_visual_digest: VisualTelemetryDigest::default(),
+            last_elapsed_whole_sec: None,
+            adaptive_predicted_durations,
             specs: SystemSpecs::loading(resolved_lang),
             primary_ssd: None,
             cpu_spring: SpringValue::new(0.0),
@@ -744,6 +871,9 @@ impl AppState {
             flyout_scroll_y: 0.0,
             flyout_scroll_target: 0.0,
             flyout_max_scroll: 0.0,
+            update_scroll_y: 0.0,
+            update_scroll_target: 0.0,
+            update_max_scroll: 0.0,
             page_scroll_y: 0.0,
             page_scroll_target: 0.0,
             page_max_scroll: 0.0,
@@ -762,6 +892,7 @@ impl AppState {
             telemetry_stop: None,
             window_minimized: None,
             pawnio_install_rx: None,
+            update_rx: None,
         }
     }
 
@@ -1006,25 +1137,43 @@ impl AppState {
         }
     }
 
-    /// Estima la duración total de un perfil a partir de los EMA calibrados en `system_metrics.json`.
-    pub fn estimated_profile_eta_sec(&self, profile: Profile) -> f64 {
-        let defaults = profile.default_tasks();
-        let mut total = self
-            .metrics
-            .task_durations_ema
-            .get("RPT")
+    /// Actualiza las duraciones predichas por el motor adaptativo a partir del modelo en disco y el contexto actual.
+    pub fn refresh_adaptive_predictions(&mut self) {
+        let live = AdaptiveLiveContext {
+            cpu_pct: self.telemetry.cpu_sustained_pct,
+            disk_pct: self.telemetry.disk_active_pct.unwrap_or(0.0),
+            ram_pct: self.telemetry.ram_pct.unwrap_or(0.0),
+            cpu_temp_c: self.telemetry.cpu_temp_c,
+            ram_temp_c: self.telemetry.ram_temp_avg_c,
+            gpu_temp_c: self.telemetry.gpu_temp_c,
+            ssd_temp_c: self.telemetry.ssd_temp_c,
+            ..AdaptiveLiveContext::default()
+        };
+        self.adaptive_predicted_durations =
+            predict_task_durations_from_disk(&self.paths.logs_dir, &self.metrics, &live);
+    }
+
+    /// Devuelve la duración esperada (en segundos) de una etapa priorizando la predicción adaptativa sobre EMA.
+    pub fn predicted_stage_sec(&self, key: &str) -> f64 {
+        self.adaptive_predicted_durations
+            .get(key)
             .copied()
-            .unwrap_or(0.5)
-            .max(crate::eta::MIN_STAGE_SEC);
-        for (i, &en) in defaults.iter().enumerate() {
+            .or_else(|| self.metrics.task_durations_ema.get(key).copied())
+            .unwrap_or(1.0)
+            .max(crate::eta::MIN_STAGE_SEC)
+    }
+
+    /// Estima la duración total de un perfil alineada con las tareas seleccionadas (`self.tasks` si coincide con el perfil activo).
+    pub fn estimated_profile_eta_sec(&self, profile: Profile) -> f64 {
+        let active_tasks = if profile == self.profile {
+            self.tasks
+        } else {
+            profile.default_tasks()
+        };
+        let mut total = self.predicted_stage_sec("RPT");
+        for (i, &en) in active_tasks.iter().enumerate() {
             if en {
-                total += self
-                    .metrics
-                    .task_durations_ema
-                    .get(TASK_KEYS[i])
-                    .copied()
-                    .unwrap_or(1.0)
-                    .max(crate::eta::MIN_STAGE_SEC);
+                total += self.predicted_stage_sec(TASK_KEYS[i]);
             }
         }
         total
@@ -1115,7 +1264,7 @@ impl AppState {
     }
 
     pub fn push_log_entry(&mut self, ts: String, level: LogLevel, message: LogMessage) {
-        self.log_lines.push(LogEntry { ts, level, message });
+        self.log_lines.push(LogEntry::new(ts, level, message));
         if self.log_lines.len() > 2000 {
             self.log_lines.drain(0..200);
         }
@@ -1129,6 +1278,7 @@ impl AppState {
             || self.changelog_open
             || self.confirm_pending.is_some()
             || self.pawnio_modal_open
+            || self.update_modal_open
             || self.active_flyout.is_some()
     }
 
@@ -1143,7 +1293,7 @@ impl AppState {
             return None;
         }
         match self.hover_hit {
-            Some(HitId::ProfileDropdown) if !self.profile_dropdown_open => Some(self.profile),
+            Some(HitId::ProfileDropdown) => Some(self.profile),
             Some(HitId::ProfileOption(0)) if self.profile_dropdown_open => Some(Profile::Basico),
             Some(HitId::ProfileOption(1)) if self.profile_dropdown_open => Some(Profile::Estandar),
             Some(HitId::ProfileOption(2)) if self.profile_dropdown_open => Some(Profile::Profundo),
@@ -1183,7 +1333,7 @@ impl AppState {
                 .iter()
                 .any(|(id, &val)| Some(*id) != self.pressed_hit && val > 0.01);
 
-        let check_pending = (0..12).any(|i| {
+        let check_pending = (0..10).any(|i| {
             let t = if self.tasks[i] { 1.0 } else { 0.0 };
             (self.task_check_anim[i] - t).abs() > 0.008
         });
@@ -1229,12 +1379,14 @@ impl AppState {
             || self.changelog_tr.is_animating(self.changelog_open)
             || self.confirm_tr.is_animating(self.confirm_pending.is_some())
             || self.pawnio_tr.is_animating(self.pawnio_modal_open)
+            || self.update_tr.is_animating(self.update_modal_open)
             || (self.state_tooltip_anim - st_tip_t).abs() > 0.004
             || (self.profile_tooltip_anim - pr_tip_t).abs() > 0.004
             || (self.page_scroll_y - self.page_scroll_target).abs() > 0.30
             || (self.log_scroll_y - self.log_scroll_target).abs() > 0.30
             || (self.changelog_scroll_y - self.changelog_scroll_target).abs() > 0.30
             || (self.flyout_scroll_y - self.flyout_scroll_target).abs() > 0.30
+            || (self.update_scroll_y - self.update_scroll_target).abs() > 0.30
     }
 
     pub fn advance_animations(&mut self, dt: f32) -> bool {
@@ -1344,7 +1496,7 @@ impl AppState {
             *val > 0.005 || Some(id) == active_press
         });
 
-        for i in 0..12 {
+        for i in 0..10 {
             let target = if self.tasks[i] { 1.0 } else { 0.0 };
             ease_towards(&mut self.task_check_anim[i], target, dt_clamped, 22.0, 0.008);
         }
@@ -1430,6 +1582,12 @@ impl AppState {
             POPUP_MODAL_OPEN_DUR_SEC,
             POPUP_MODAL_CLOSE_DUR_SEC,
         );
+        self.update_tr.step(
+            self.update_modal_open,
+            dt_clamped,
+            POPUP_MODAL_OPEN_DUR_SEC,
+            POPUP_MODAL_CLOSE_DUR_SEC,
+        );
 
         ease_towards(
             &mut self.state_tooltip_anim,
@@ -1478,6 +1636,15 @@ impl AppState {
             self.flyout_scroll_target,
             dt_clamped,
             22.0,
+            0.30,
+        ) {
+            layout_dirty = true;
+        }
+        if ease_towards(
+            &mut self.update_scroll_y,
+            self.update_scroll_target,
+            dt_clamped,
+            20.0,
             0.30,
         ) {
             layout_dirty = true;
@@ -1569,11 +1736,7 @@ mod tests {
 
     #[test]
     fn structured_log_entry_retranslates_live_on_language_switch() {
-        let entry = LogEntry {
-            ts: "12:00:00".to_string(),
-            level: LogLevel::Ok,
-            message: LogMessage::T09Ok,
-        };
+        let entry = LogEntry::new("12:00:00".to_string(), LogLevel::Ok, LogMessage::T08DismOk);
         let es = entry.format_line(Language::Es);
         let en = entry.format_line(Language::En);
         assert!(es.contains("[12:00:00] [OK]") && es.contains("Imagen de Windows"));
@@ -1702,5 +1865,24 @@ mod tests {
         assert_eq!(state.health_state, SystemHealthState::Optimo);
         assert_eq!(state.health_score, 100);
         assert!(state.active_flyout.is_none());
+    }
+
+    #[test]
+    fn estimated_profile_eta_syncs_live_with_selected_tasks() {
+        let mut state = AppState::new(1.0);
+        state.profile = Profile::Estandar;
+        state.tasks = Profile::Estandar.default_tasks();
+        let full_eta = state.estimated_profile_eta_sec(Profile::Estandar);
+        // Desmarcar tareas en el perfil activo reduce dinámicamente la estimación previa
+        state.tasks[2] = false;
+        state.tasks[4] = false;
+        let partial_eta = state.estimated_profile_eta_sec(Profile::Estandar);
+        assert!(
+            partial_eta < full_eta,
+            "partial_eta ({partial_eta}) should be < full_eta ({full_eta})"
+        );
+        // Previsualizar otro perfil en el desplegable sigue usando sus tareas por defecto
+        let deep_eta = state.estimated_profile_eta_sec(Profile::Profundo);
+        assert!(deep_eta > full_eta);
     }
 }

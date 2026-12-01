@@ -634,7 +634,7 @@ impl TelemetrySampler {
         self.pawnio.rediscover_ram_sensors();
     }
 
-    /// Reabre los contadores PDH de GPU y el handle IOCTL de disco (imprescindible tras `lodctr /r` en T11 o al pulsar `↻`).
+    /// Reabre los contadores PDH de GPU y el handle IOCTL de disco al refrescar hardware (`↻`).
     pub fn reinit_counters(&mut self) {
         self.gpu_pdh = GpuPdhMonitor::open(self.gpu_luid);
         self.pdh_fail_streak = 0;
@@ -792,44 +792,53 @@ pub fn query_dxgi_primary_gpu() -> (String, f64) {
     (name, vram_gb)
 }
 
-pub fn query_dxgi_primary_gpu_with_luid() -> (String, f64, Option<(i32, u32)>) {
-    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
-        Ok(f) => f,
-        Err(_) => return ("GPU".to_string(), 0.0, None),
-    };
-    let mut best_name = String::new();
-    let mut best_vram = 0u64;
-    let mut best_luid: Option<(i32, u32)> = None;
-    let mut idx = 0u32;
+type CachedDxgiGpu = (String, f64, Option<(i32, u32)>);
 
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
-        idx += 1;
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-            let end = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..end])
-                .trim()
-                .to_string();
-            let vram = desc.DedicatedVideoMemory as u64;
-            if (!is_sw && (best_luid.is_none() || vram >= best_vram)) || best_name.is_empty() {
-                best_name = name;
-                best_vram = vram;
-                if !is_sw {
-                    best_luid = Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+pub fn query_dxgi_primary_gpu_with_luid() -> CachedDxgiGpu {
+    static CACHED_GPU: std::sync::OnceLock<CachedDxgiGpu> = std::sync::OnceLock::new();
+    CACHED_GPU
+        .get_or_init(|| {
+            let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+                Ok(f) => f,
+                Err(_) => return ("GPU".to_string(), 0.0, None),
+            };
+            let mut best_name = String::new();
+            let mut best_vram = 0u64;
+            let mut best_luid: Option<(i32, u32)> = None;
+            let mut idx = 0u32;
+
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+                idx += 1;
+                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                    let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+                    let end = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..end])
+                        .trim()
+                        .to_string();
+                    let vram = desc.DedicatedVideoMemory as u64;
+                    if (!is_sw && (best_luid.is_none() || vram >= best_vram))
+                        || best_name.is_empty()
+                    {
+                        best_name = name;
+                        best_vram = vram;
+                        if !is_sw {
+                            best_luid = Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    if best_name.is_empty() {
-        best_name = "GPU".to_string();
-    }
-    let vram_gb = (best_vram as f64) / 1_073_741_824.0;
-    (best_name, vram_gb, best_luid)
+            if best_name.is_empty() {
+                best_name = "GPU".to_string();
+            }
+            let vram_gb = (best_vram as f64) / 1_073_741_824.0;
+            (best_name, vram_gb, best_luid)
+        })
+        .clone()
 }
 
 fn shorten_gpu_name(name: &str) -> String {
@@ -1338,36 +1347,25 @@ pub fn collect_system_specs_localized(
 ) -> SystemSpecs {
     let s = tr(lang);
 
-    let product = reg_read_sz(
+    let (product, build_str, disp_ver, ubr) = if let Some(cv_key) = RegKeyGuard::open(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        "ProductName",
-    )
-    .unwrap_or_else(|| "Windows".to_string());
-    let build_str = reg_read_sz(
-        HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        "CurrentBuildNumber",
-    )
-    .unwrap_or_else(|| "0".to_string());
+    ) {
+        (
+            cv_key.read_sz("ProductName").unwrap_or_else(|| "Windows".to_string()),
+            cv_key.read_sz("CurrentBuildNumber").unwrap_or_else(|| "0".to_string()),
+            cv_key.read_sz("DisplayVersion").unwrap_or_default(),
+            cv_key.read_dword("UBR").unwrap_or(0),
+        )
+    } else {
+        ("Windows".to_string(), "0".to_string(), String::new(), 0)
+    };
     let build_num: u32 = build_str.parse().unwrap_or(0);
     let os_name = if build_num >= 22000 && product.contains("Windows 10") {
         product.replace("Windows 10", "Windows 11")
     } else {
         product
     };
-    let disp_ver = reg_read_sz(
-        HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        "DisplayVersion",
-    )
-    .unwrap_or_default();
-    let ubr = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
-        "UBR",
-    )
-    .unwrap_or(0);
     let uptime_sec = unsafe { GetTickCount64() } / 1000;
     let up_days = uptime_sec / 86400;
     let up_hrs = (uptime_sec % 86400) / 3600;
@@ -1628,103 +1626,101 @@ fn format_nvidia_or_raw_driver(desc: &str, raw_ver: &str) -> String {
     raw_ver.to_string()
 }
 
-pub fn reg_key_exists(root: HKEY, subkey: &str) -> bool {
-    let sub_w: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
-    let mut hkey = HKEY::default();
-    let ok = unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) };
-    if ok.is_ok() {
-        unsafe {
-            let _ = RegCloseKey(hkey);
+struct RegKeyGuard(HKEY);
+
+impl RegKeyGuard {
+    fn open(root: HKEY, subkey: &str) -> Option<Self> {
+        let sub_w: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_ok() {
+            Some(Self(hkey))
+        } else {
+            None
         }
-        true
-    } else {
-        false
     }
+
+    fn read_dword(&self, name: &str) -> Option<u32> {
+        let name_w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let res = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut len),
+            )
+        };
+        if res.is_ok() && ty == REG_DWORD {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn read_sz(&self, name: &str) -> Option<String> {
+        let name_w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let mut len = 0u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        let probe = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut len),
+            )
+        };
+        if probe.is_err() || len == 0 || ty != REG_SZ {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let res = unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if res.is_err() {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        Some(String::from_utf16_lossy(&u16s[..end]).trim().to_string())
+    }
+}
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+pub fn reg_key_exists(root: HKEY, subkey: &str) -> bool {
+    RegKeyGuard::open(root, subkey).is_some()
 }
 
 pub fn reg_read_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
-    let sub_w: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
-    let name_w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-    let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
-        return None;
-    }
-
-    let mut val = 0u32;
-    let mut len = std::mem::size_of::<u32>() as u32;
-    let mut ty = REG_VALUE_TYPE::default();
-    let res = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut ty),
-            Some(&mut val as *mut u32 as *mut u8),
-            Some(&mut len),
-        )
-    };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-    if res.is_ok() && ty == REG_DWORD {
-        Some(val)
-    } else {
-        None
-    }
+    RegKeyGuard::open(root, subkey)?.read_dword(name)
 }
 
 pub fn reg_read_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
-    let sub_w: Vec<u16> = format!("{subkey}\0").encode_utf16().collect();
-    let name_w: Vec<u16> = format!("{name}\0").encode_utf16().collect();
-    let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
-        return None;
-    }
-
-    let mut len = 0u32;
-    let mut ty = REG_VALUE_TYPE::default();
-    let probe = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut ty),
-            None,
-            Some(&mut len),
-        )
-    };
-    if probe.is_err() || len == 0 || ty != REG_SZ {
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-        return None;
-    }
-
-    let mut buf = vec![0u8; len as usize];
-    let res = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            Some(&mut ty),
-            Some(buf.as_mut_ptr()),
-            Some(&mut len),
-        )
-    };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-    if res.is_err() {
-        return None;
-    }
-    let u16s: Vec<u16> = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-    Some(String::from_utf16_lossy(&u16s[..end]).trim().to_string())
+    RegKeyGuard::open(root, subkey)?.read_sz(name)
 }
 
 pub fn reg_read_multi_sz(root: HKEY, subkey: &str, name: &str) -> Option<Vec<String>> {

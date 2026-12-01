@@ -35,6 +35,18 @@ impl RectF {
         px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
     }
 
+    #[cfg(test)]
+    pub fn intersects(self, other: RectF) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && other.w > 0.0
+            && other.h > 0.0
+            && self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
+
     pub fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
@@ -107,18 +119,18 @@ pub struct Layout {
     pub dev_btn_export: RectF,
     pub dev_btn_err: RectF,
 
-    // Tarjeta 2: Perfil, Optimización general, Resumen de áreas y Tareas
+    // Tarjeta 2: Perfil, insignia de tareas activas, Resumen de áreas y Tareas (10 seguras v1.3.0)
     pub profile_card: RectF,
     pub profile_label: RectF,
     pub profile_dropdown: RectF,
-    pub btn_optimize: RectF,
+    pub profile_tasks_badge: RectF,
     pub profile_desc: RectF,
     pub profile_areas: RectF,
     pub btn_toggle_tasks: RectF,
     pub tasks_panel: RectF,
     pub task_col1_hdr: RectF,
     pub task_col2_hdr: RectF,
-    pub task_checks: [RectF; 12],
+    pub task_checks: [RectF; 10],
 
     // Tarjeta 3: Registro de actividad
     pub log_card: RectF,
@@ -159,10 +171,12 @@ pub struct Layout {
     pub opt_lang_es: RectF,
     pub opt_lang_en: RectF,
     pub opt_chk_notify: RectF,
+    pub opt_chk_auto_updates: RectF,
     pub opt_btn_open_logs: RectF,
     pub opt_btn_purge_logs: RectF,
     pub opt_btn_export_diag: RectF,
     pub opt_btn_devtools: RectF,
+    pub opt_btn_check_updates: RectF,
     pub opt_btn_install_pawnio: RectF,
     pub opt_btn_changelog: RectF,
 
@@ -183,7 +197,70 @@ pub struct Layout {
     pub pawnio_btn_later: RectF,
     pub pawnio_btn_install: RectF,
 
+    pub update_modal: RectF,
+    pub update_close: RectF,
+    pub update_notes_viewport: RectF,
+    pub update_scrollbar_track: RectF,
+    pub update_scrollbar_thumb: RectF,
+    pub update_content_h: f32,
+    pub update_btn_skip: RectF,
+    pub update_btn_later: RectF,
+    pub update_btn_download: RectF,
+
     pub hits: Vec<HitTarget>,
+}
+
+/// Geometría medida del panel lateral de información del perfil (siempre al lado derecho, jamás debajo del desplegable).
+#[derive(Debug, Clone)]
+pub struct ProfileTooltipLayout {
+    pub rect: RectF,
+    pub hdr_h: f32,
+    pub bullet_heights: Vec<f32>,
+}
+
+/// Calcula la geometría del panel de información de cada perfil estrictamente al lado derecho
+/// del botón/menú desplegable, con ajuste multilínea real para evitar cualquier recorte o solapamiento.
+pub fn compute_profile_tooltip_layout(
+    layout: &Layout,
+    dropdown_open: bool,
+    hdr: &str,
+    bullets: &[&str],
+) -> ProfileTooltipLayout {
+    let anchor = if dropdown_open && layout.dropdown_popup.w > 0.0 {
+        layout.dropdown_popup
+    } else {
+        layout.profile_dropdown
+    };
+    let gap = 10.0_f32;
+    let right_margin = 16.0_f32;
+    let tip_x = anchor.right() + gap;
+    let avail_right = (layout.viewport_w - tip_x - right_margin).max(160.0);
+    let tip_w = avail_right.min(420.0);
+    let inner_w = (tip_w - 24.0).max(120.0);
+
+    let hdr_lines = estimate_wrapped_lines(hdr, inner_w, 7.1);
+    let hdr_h = (hdr_lines as f32) * 18.0 + 4.0;
+
+    let mut bullet_heights = Vec::with_capacity(bullets.len());
+    let mut bullets_total_h = 0.0_f32;
+    for b in bullets {
+        let line = format!("• {b}");
+        let lines = estimate_wrapped_lines(&line, inner_w, 6.4);
+        let h = (lines as f32) * 16.5 + 3.0;
+        bullet_heights.push(h);
+        bullets_total_h += h;
+    }
+
+    let raw_h = 10.0 + hdr_h + 6.0 + bullets_total_h + 10.0;
+    let tip_h = raw_h.min((layout.viewport_h - 16.0).max(60.0));
+    let max_y = (layout.viewport_h - tip_h - 8.0).max(8.0);
+    let tip_y = anchor.y.clamp(8.0, max_y);
+
+    ProfileTooltipLayout {
+        rect: RectF::new(tip_x, tip_y, tip_w, tip_h),
+        hdr_h,
+        bullet_heights,
+    }
 }
 
 /// Estima de forma conservadora cuántas líneas ocupa un texto al ajustarse (`word wrap`) en DirectWrite.
@@ -363,7 +440,7 @@ impl Layout {
             l.ram_warn_btn = RectF::new(t.right() - 28.0, t.y + 6.0, 22.0, 22.0);
         }
         if state.has_gpu_temp_alert() {
-            let t = l.hw_tiles[3];
+            let t = l.hw_tiles[2];
             l.gpu_warn_btn = RectF::new(t.right() - 28.0, t.y + 6.0, 22.0, 22.0);
         }
         let ssd_t = l.hw_tiles[4];
@@ -417,15 +494,15 @@ impl Layout {
         }
 
         // ====================================================================
-        // 2. TARJETA PERFIL, RESUMEN DINÁMICO DE ÁREAS Y TAREAS INDIVIDUALES
+        // 2. TARJETA PERFIL, RESUMEN DINÁMICO DE ÁREAS Y TAREAS INDIVIDUALES (10 tareas seguras)
         // ====================================================================
         let prof_top = y;
         let mut py = prof_top + 16.0;
         l.profile_label = RectF::new(inner_x, py + 7.0, 62.0, 26.0);
-        let opt_w = 205.0;
-        let dd_w = (inner_w - 70.0 - opt_w - 16.0).clamp(220.0, 300.0);
+        let badge_w = 168.0;
+        let dd_w = (inner_w - 70.0 - badge_w - 14.0).clamp(220.0, 290.0);
         l.profile_dropdown = RectF::new(l.profile_label.right() + 6.0, py, dd_w, 40.0);
-        l.btn_optimize = RectF::new(inner_x + inner_w - opt_w, py, opt_w, 40.0);
+        l.profile_tasks_badge = RectF::new(inner_x + inner_w - badge_w, py + 5.0, badge_w, 30.0);
         py += 46.0;
 
         l.profile_desc = RectF::new(inner_x, py, inner_w, 20.0);
@@ -438,7 +515,7 @@ impl Layout {
 
         if state.tasks_tr.is_visible() {
             let e = state.tasks_tr.eased(state.tasks_expanded);
-            let full_tasks_h = 212.0;
+            let full_tasks_h = 182.0;
             let cur_tasks_h = full_tasks_h * e;
             py += 12.0 * e;
             let col_gap = 20.0;
@@ -449,10 +526,10 @@ impl Layout {
             l.task_col2_hdr = RectF::new(col2_x, t_top, col_w, 22.0);
             let rows_y = t_top + 26.0;
             let row_h = 30.0;
-            for i in 0..6 {
+            for i in 0..5 {
                 let ry = rows_y + (i as f32) * row_h;
                 l.task_checks[i] = RectF::new(inner_x, ry, col_w, 26.0);
-                l.task_checks[i + 6] = RectF::new(col2_x, ry, col_w, 26.0);
+                l.task_checks[i + 5] = RectF::new(col2_x, ry, col_w, 26.0);
             }
             l.tasks_panel = RectF::new(inner_x, t_top, inner_w, cur_tasks_h);
             py += cur_tasks_h;
@@ -605,7 +682,7 @@ impl Layout {
                     if l.gpu_warn_btn.w > 0.0 {
                         l.gpu_warn_btn
                     } else {
-                        l.hw_tiles[3]
+                        l.hw_tiles[2]
                     }
                 }
                 ActionFlyoutKind::SsdAlert => {
@@ -684,48 +761,52 @@ impl Layout {
         if state.options_open || state.options_tr.is_visible() {
             let show_pawnio_btn = !state.telemetry.pawnio_available;
             let mw = 496.0_f32.min(l.viewport_w - 40.0);
-            let base_mh = if show_pawnio_btn { 536.0_f32 } else { 492.0_f32 };
-            let mh = base_mh.min(l.viewport_h - 32.0);
+            let base_mh = if show_pawnio_btn { 588.0_f32 } else { 548.0_f32 };
+            let mh = base_mh.min(l.viewport_h - 24.0);
             let mx = (l.viewport_w - mw) * 0.5;
             let my = (l.viewport_h - mh) * 0.5;
             l.options_modal = RectF::new(mx, my, mw, mh);
 
             let ox = mx + 22.0;
             let ow = mw - 44.0;
-            let mut oy = my + 18.0;
+            let mut oy = my + 16.0;
             l.options_close = RectF::new(mx + mw - 46.0, oy - 2.0, 30.0, 30.0);
-            oy += 42.0;
+            oy += 38.0;
 
-            oy += 22.0;
+            oy += 20.0;
             let seg3 = (ow - 12.0) / 3.0;
-            l.opt_theme_auto = RectF::new(ox, oy, seg3, 36.0);
-            l.opt_theme_dark = RectF::new(ox + seg3 + 6.0, oy, seg3, 36.0);
-            l.opt_theme_light = RectF::new(ox + (seg3 + 6.0) * 2.0, oy, seg3, 36.0);
-            oy += 50.0;
+            l.opt_theme_auto = RectF::new(ox, oy, seg3, 34.0);
+            l.opt_theme_dark = RectF::new(ox + seg3 + 6.0, oy, seg3, 34.0);
+            l.opt_theme_light = RectF::new(ox + (seg3 + 6.0) * 2.0, oy, seg3, 34.0);
+            oy += 46.0;
 
-            oy += 22.0;
-            l.opt_lang_auto = RectF::new(ox, oy, seg3, 36.0);
-            l.opt_lang_es = RectF::new(ox + seg3 + 6.0, oy, seg3, 36.0);
-            l.opt_lang_en = RectF::new(ox + (seg3 + 6.0) * 2.0, oy, seg3, 36.0);
-            oy += 50.0;
+            oy += 20.0;
+            l.opt_lang_auto = RectF::new(ox, oy, seg3, 34.0);
+            l.opt_lang_es = RectF::new(ox + seg3 + 6.0, oy, seg3, 34.0);
+            l.opt_lang_en = RectF::new(ox + (seg3 + 6.0) * 2.0, oy, seg3, 34.0);
+            oy += 46.0;
 
-            oy += 22.0;
-            l.opt_chk_notify = RectF::new(ox, oy, ow, 28.0);
-            oy += 42.0;
+            oy += 20.0;
+            l.opt_chk_notify = RectF::new(ox, oy, ow, 26.0);
+            oy += 30.0;
+            l.opt_chk_auto_updates = RectF::new(ox, oy, ow, 26.0);
+            oy += 36.0;
 
-            oy += 22.0;
+            oy += 20.0;
             let half = (ow - 10.0) / 2.0;
-            l.opt_btn_open_logs = RectF::new(ox, oy, half, 36.0);
-            l.opt_btn_purge_logs = RectF::new(ox + half + 10.0, oy, half, 36.0);
-            oy += 44.0;
-            l.opt_btn_export_diag = RectF::new(ox, oy, half, 36.0);
-            l.opt_btn_devtools = RectF::new(ox + half + 10.0, oy, half, 36.0);
-            oy += 44.0;
+            l.opt_btn_open_logs = RectF::new(ox, oy, half, 34.0);
+            l.opt_btn_purge_logs = RectF::new(ox + half + 10.0, oy, half, 34.0);
+            oy += 40.0;
+            l.opt_btn_export_diag = RectF::new(ox, oy, half, 34.0);
+            l.opt_btn_devtools = RectF::new(ox + half + 10.0, oy, half, 34.0);
+            oy += 40.0;
+            l.opt_btn_check_updates = RectF::new(ox, oy, ow, 34.0);
+            oy += 40.0;
             if show_pawnio_btn {
-                l.opt_btn_install_pawnio = RectF::new(ox, oy, ow, 36.0);
-                oy += 44.0;
+                l.opt_btn_install_pawnio = RectF::new(ox, oy, ow, 34.0);
+                oy += 40.0;
             }
-            l.opt_btn_changelog = RectF::new(ox, oy, ow, 50.0);
+            l.opt_btn_changelog = RectF::new(ox, oy, ow, 48.0);
         }
 
         if state.changelog_open || state.changelog_tr.is_visible() {
@@ -784,6 +865,54 @@ impl Layout {
                 RectF::new(l.pawnio_btn_install.x - 10.0 - 118.0, py2 + ph - 54.0, 118.0, 38.0);
         }
 
+        if state.update_modal_open || state.update_tr.is_visible() {
+            let uw = 540.0_f32.min(l.viewport_w - 40.0);
+            let uh = 420.0_f32.min(l.viewport_h - 36.0);
+            let ux = (l.viewport_w - uw) * 0.5;
+            let uy = (l.viewport_h - uh) * 0.5;
+            l.update_modal = RectF::new(ux, uy, uw, uh);
+            l.update_close = RectF::new(ux + uw - 44.0, uy + 14.0, 28.0, 28.0);
+
+            let vp_y = uy + 110.0;
+            let vp_h = (uh - 182.0).max(96.0);
+            l.update_notes_viewport = RectF::new(ux + 22.0, vp_y, uw - 44.0, vp_h);
+            l.update_scrollbar_track = RectF::new(
+                l.update_notes_viewport.right() - 10.0,
+                vp_y + 6.0,
+                6.0,
+                (vp_h - 12.0).max(20.0),
+            );
+            let notes_text = state
+                .update_available
+                .as_ref()
+                .map(|u| u.notes.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(tr(state.lang()).update_modal_no_notes);
+            let inner_text_w = (l.update_notes_viewport.w - 30.0).max(120.0);
+            let total_lines = estimate_wrapped_lines(notes_text, inner_text_w, 6.4);
+            let total_h = (total_lines as f32) * 18.0 + 20.0;
+            l.update_content_h = total_h;
+            if total_h > vp_h + 0.5 {
+                let ratio = (vp_h / total_h).clamp(0.14, 1.0);
+                let thumb_h = (l.update_scrollbar_track.h * ratio).max(26.0);
+                let max_s = (total_h - vp_h).max(1.0);
+                let frac = (state.update_scroll_y / max_s).clamp(0.0, 1.0);
+                let thumb_y =
+                    l.update_scrollbar_track.y + (l.update_scrollbar_track.h - thumb_h) * frac;
+                l.update_scrollbar_thumb =
+                    RectF::new(l.update_scrollbar_track.x, thumb_y, 6.0, thumb_h);
+            }
+
+            let btn_y = uy + uh - 54.0;
+            let w_dl = 176.0_f32.min((uw - 44.0) * 0.42);
+            let w_later = 104.0_f32.min((uw - 44.0) * 0.24);
+            l.update_btn_download = RectF::new(ux + uw - 22.0 - w_dl, btn_y, w_dl, 38.0);
+            l.update_btn_later =
+                RectF::new(l.update_btn_download.x - 10.0 - w_later, btn_y, w_later, 38.0);
+            let skip_w = (l.update_btn_later.x - (ux + 22.0) - 10.0).clamp(110.0, 170.0);
+            l.update_btn_skip = RectF::new(ux + 22.0, btn_y + 3.0, skip_w, 32.0);
+        }
+
         l.register_hits(state);
         l
     }
@@ -795,6 +924,29 @@ impl Layout {
             self.push_hit(HitId::ConfirmCardBody, self.confirm_modal);
             self.push_hit(
                 HitId::ConfirmScrim,
+                RectF::new(0.0, 0.0, self.viewport_w, self.viewport_h),
+            );
+            return;
+        }
+
+        if state.update_modal_open {
+            self.push_hit(HitId::UpdateClose, self.update_close);
+            if self.update_scrollbar_thumb.h > 0.0 {
+                self.push_hit(
+                    HitId::UpdateScrollThumb,
+                    self.update_scrollbar_thumb.expand(4.0, 2.0),
+                );
+                self.push_hit(
+                    HitId::UpdateScrollTrack,
+                    self.update_scrollbar_track.expand(4.0, 0.0),
+                );
+            }
+            self.push_hit(HitId::UpdateSkip, self.update_btn_skip);
+            self.push_hit(HitId::UpdateLater, self.update_btn_later);
+            self.push_hit(HitId::UpdateDownload, self.update_btn_download);
+            self.push_hit(HitId::UpdateCardBody, self.update_modal);
+            self.push_hit(
+                HitId::UpdateScrim,
                 RectF::new(0.0, 0.0, self.viewport_w, self.viewport_h),
             );
             return;
@@ -842,10 +994,12 @@ impl Layout {
             self.push_hit(HitId::OptLangEs, self.opt_lang_es);
             self.push_hit(HitId::OptLangEn, self.opt_lang_en);
             self.push_hit(HitId::OptNotifyDone, self.opt_chk_notify);
+            self.push_hit(HitId::OptAutoCheckUpdates, self.opt_chk_auto_updates);
             self.push_hit(HitId::OptOpenLogs, self.opt_btn_open_logs);
             self.push_hit(HitId::OptPurgeLogs, self.opt_btn_purge_logs);
             self.push_hit(HitId::OptExportDiag, self.opt_btn_export_diag);
             self.push_hit(HitId::OptToggleDevTools, self.opt_btn_devtools);
+            self.push_hit(HitId::OptCheckUpdates, self.opt_btn_check_updates);
             self.push_hit(HitId::OptInstallPawnIo, self.opt_btn_install_pawnio);
             self.push_hit(HitId::OptViewChangelog, self.opt_btn_changelog);
             self.push_hit(HitId::OptionsCardBody, self.options_modal);
@@ -925,10 +1079,9 @@ impl Layout {
         }
 
         self.push_hit(HitId::ProfileDropdown, self.profile_dropdown);
-        self.push_hit(HitId::BtnOptimize, self.btn_optimize);
         self.push_hit(HitId::ToggleTasks, self.btn_toggle_tasks);
         if state.tasks_expanded && state.tasks_tr.progress > 0.7 {
-            for i in 0..12 {
+            for i in 0..10 {
                 self.push_hit(HitId::TaskCheck(i), self.task_checks[i]);
             }
         }
@@ -1013,9 +1166,9 @@ mod tests {
             .stability_diagnostics
             .last_run_operational_warnings
             .push(OperationalWarningRecord {
-                code: OperationalWarnCode::T05SoftwareDistributionLocked,
-                stage: "T05".to_string(),
-                detail: "SoftwareDistribution en uso".to_string(),
+                code: OperationalWarnCode::WindowsUpdateActiveSkipped,
+                stage: "T08".to_string(),
+                detail: "TrustedInstaller activo".to_string(),
             });
 
         for (w, h) in [(1060.0_f32, 760.0_f32), (660.0_f32, 540.0_f32)] {
@@ -1083,5 +1236,125 @@ mod tests {
         assert_eq!(narrow.step_heights.len(), 2);
         assert!(narrow.step_heights.iter().all(|&h| h >= 21.0));
         assert!(estimate_wrapped_lines(trace, 420.0, 6.4) >= 2);
+    }
+
+    #[test]
+    fn profile_tooltip_always_renders_beside_dropdown_never_overlapping_across_all_viewports() {
+        use crate::core::Profile;
+        use crate::i18n::{profile_label, profile_tooltip_lines, Language};
+
+        let viewports = [
+            (660.0_f32, 500.0_f32),
+            (800.0_f32, 600.0_f32),
+            (900.0_f32, 680.0_f32),
+            (1060.0_f32, 760.0_f32),
+            (1440.0_f32, 900.0_f32),
+        ];
+
+        for &(vw, vh) in &viewports {
+            for &open in &[false, true] {
+                let mut state = AppState::new(1.0);
+                state.profile_dropdown_open = open;
+                let l = Layout::compute(&state, vw, vh);
+
+                for lang in [Language::Es, Language::En] {
+                    let s = tr(lang);
+                    for prof in [Profile::Basico, Profile::Estandar, Profile::Profundo] {
+                        let hdr = format!("{}: {}", s.profile_tooltip_hdr, profile_label(lang, prof));
+                        let bullets = profile_tooltip_lines(lang, prof);
+                        let tip = compute_profile_tooltip_layout(&l, open, &hdr, bullets);
+
+                        // 1. Siempre estrictamente al lado derecho (jamás debajo del selector)
+                        assert!(
+                            tip.rect.x >= l.profile_dropdown.right() + 8.0,
+                            "Tooltip must sit beside dropdown at {vw}x{vh} (open={open}), got x={} vs dd.right={}",
+                            tip.rect.x,
+                            l.profile_dropdown.right()
+                        );
+                        // 2. Cero solapamiento con el botón de perfil ni con el menú desplegable ni sus opciones
+                        assert!(
+                            !tip.rect.intersects(l.profile_dropdown),
+                            "Tooltip overlapped profile_dropdown at {vw}x{vh}"
+                        );
+                        if open {
+                            assert!(
+                                !tip.rect.intersects(l.dropdown_popup),
+                                "Tooltip overlapped dropdown_popup at {vw}x{vh}"
+                            );
+                            for (idx, item) in l.dropdown_items.iter().enumerate() {
+                                assert!(
+                                    !tip.rect.intersects(*item),
+                                    "Tooltip overlapped dropdown_items[{idx}] at {vw}x{vh}"
+                                );
+                            }
+                        }
+                        // 3. Siempre íntegramente dentro del viewport sin clipping
+                        assert!(tip.rect.right() <= vw - 8.0, "Tooltip clipped right at {vw}x{vh}");
+                        assert!(tip.rect.bottom() <= vh - 4.0, "Tooltip clipped bottom at {vw}x{vh}");
+                        assert!(tip.rect.y >= 8.0);
+                        assert!(tip.rect.w >= 200.0, "Tooltip too narrow ({}) at {vw}x{vh}", tip.rect.w);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn options_updater_controls_and_update_modal_are_strictly_isolated_and_non_overlapping() {
+        use crate::core::updater::UpdateReleaseInfo;
+
+        let mut state = AppState::new(1.0);
+        state.telemetry.pawnio_available = false;
+        state.options_open = true;
+
+        for (w, h) in [(1060.0_f32, 760.0_f32), (800.0_f32, 620.0_f32)] {
+            let l = Layout::compute(&state, w, h);
+            let (ax, ay) = center(l.opt_chk_auto_updates);
+            let (cx, cy) = center(l.opt_btn_check_updates);
+            let (nx, ny) = center(l.opt_chk_notify);
+            let (vx, vy) = center(l.opt_btn_changelog);
+
+            assert_eq!(l.hit_test(nx, ny), Some(HitId::OptNotifyDone));
+            assert_eq!(l.hit_test(ax, ay), Some(HitId::OptAutoCheckUpdates));
+            assert_eq!(l.hit_test(cx, cy), Some(HitId::OptCheckUpdates));
+            assert_eq!(l.hit_test(vx, vy), Some(HitId::OptViewChangelog));
+            assert!(!l.opt_chk_notify.intersects(l.opt_chk_auto_updates));
+            assert!(!l.opt_btn_check_updates.intersects(l.opt_btn_devtools));
+            assert!(!l.opt_btn_check_updates.intersects(l.opt_btn_install_pawnio));
+            assert!(!l.opt_btn_check_updates.intersects(l.opt_btn_changelog));
+            assert!(l.opt_btn_changelog.bottom() <= l.options_modal.bottom());
+        }
+
+        // Modal "Actualización disponible" con notas largas y scroll
+        state.options_open = false;
+        state.update_modal_open = true;
+        state.update_available = Some(UpdateReleaseInfo {
+            version: "9.9.9".to_string(),
+            tag_name: "v9.9.9".to_string(),
+            name: "Limpia Windows v9.9.9".to_string(),
+            html_url: "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v9.9.9".to_string(),
+            notes: "• Línea de prueba de notas de actualización.\n".repeat(25),
+            simulated: true,
+        });
+
+        for (w, h) in [(660.0_f32, 500.0_f32), (1060.0_f32, 760.0_f32), (1440.0_f32, 900.0_f32)] {
+            let l = Layout::compute(&state, w, h);
+            let (dx, dy) = center(l.update_btn_download);
+            let (lx, ly) = center(l.update_btn_later);
+            let (sx, sy) = center(l.update_btn_skip);
+            let (clx, cly) = center(l.update_close);
+
+            assert_eq!(l.hit_test(dx, dy), Some(HitId::UpdateDownload));
+            assert_eq!(l.hit_test(lx, ly), Some(HitId::UpdateLater));
+            assert_eq!(l.hit_test(sx, sy), Some(HitId::UpdateSkip));
+            assert_eq!(l.hit_test(clx, cly), Some(HitId::UpdateClose));
+            assert_eq!(l.hit_test(4.0, 4.0), Some(HitId::UpdateScrim));
+            assert!(!l.update_btn_skip.intersects(l.update_btn_later));
+            assert!(!l.update_btn_later.intersects(l.update_btn_download));
+            assert!(!l.update_notes_viewport.intersects(l.update_btn_download));
+            assert!(l.update_modal.right() <= w - 8.0);
+            assert!(l.update_modal.bottom() <= h - 8.0);
+            assert!(l.update_scrollbar_thumb.h > 0.0, "Long notes must activate scrollbar");
+        }
     }
 }

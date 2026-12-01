@@ -23,14 +23,70 @@ const PROTECTED_TOKENS: &[&str] = &[
     "radeon",
 ];
 
+/// Normaliza una ruta absoluta de Windows al formato extendido `\\?\` (o `\\?\UNC\`)
+/// para soportar rutas largas superiores a `MAX_PATH = 260` caracteres de forma segura.
+/// Si la ruta es relativa o contiene `..`, se devuelve sin prefijar para no desactivar
+/// la validación de navegación de `SafeWhitelist`.
+pub fn to_extended_win32_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return path.to_path_buf();
+    }
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return path.to_path_buf();
+    }
+
+    let mut clean = String::with_capacity(raw.len() + 8);
+    let mut is_unc = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                let ps = prefix.as_os_str().to_string_lossy();
+                if let Some(rest) = ps.strip_prefix(r"\\") {
+                    is_unc = true;
+                    clean.push_str(rest);
+                } else {
+                    clean.push_str(&ps);
+                }
+            }
+            Component::RootDir => {
+                if !clean.ends_with('\\') {
+                    clean.push('\\');
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return path.to_path_buf(),
+            Component::Normal(seg) => {
+                if !clean.is_empty() && !clean.ends_with('\\') {
+                    clean.push('\\');
+                }
+                clean.push_str(&seg.to_string_lossy());
+            }
+        }
+    }
+    if clean.is_empty() {
+        return path.to_path_buf();
+    }
+    if is_unc {
+        PathBuf::from(format!(r"\\?\UNC\{clean}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{clean}"))
+    }
+}
+
 /// Comprueba mediante API Win32 (`GetFileAttributesW`) si la ruta tiene `FILE_ATTRIBUTE_REPARSE_POINT`
 /// (symlinks, junctions NTFS o puntos de montaje). Jamás debemos seguir ni atravesar un reparse point.
 pub fn is_reparse_point(path: &Path) -> bool {
-    let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+    let ext = to_extended_win32_path(path);
+    let mut wide: Vec<u16> = ext.as_os_str().to_string_lossy().encode_utf16().collect();
     wide.push(0);
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
-        return fs::symlink_metadata(path)
+        return fs::symlink_metadata(&ext)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
     }
@@ -165,8 +221,8 @@ impl SafeWhitelist {
         Self::from_roots(&candidates)
     }
 
-    /// Perfil Estándar (T03): temporales de sistema (`%WINDIR%\Temp`) y cachés seguras de Windows
-    /// (`WER\ReportArchive`, `WER\ReportQueue`, caché de Optimización de entrega).
+    /// Perfil Estándar (T03): temporales de sistema (`%WINDIR%\Temp`) y reportes `WER`
+    /// (`WER\ReportArchive`, `WER\ReportQueue`), excluyendo `DeliveryOptimization` de Windows Update.
     pub fn system_temp_whitelist() -> Self {
         let mut candidates = Vec::new();
         if let Ok(wd) = std::env::var("WINDIR") {
@@ -182,25 +238,58 @@ impl SafeWhitelist {
             candidates.push(pd_path.join("Microsoft\\Windows\\WER\\ReportArchive"));
             candidates.push(pd_path.join("Microsoft\\Windows\\WER\\ReportQueue"));
         }
-        if let Ok(wd) = std::env::var("WINDIR") {
-            candidates.push(
-                PathBuf::from(wd)
-                    .join("ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache"),
-            );
-        }
         Self::from_roots(&candidates)
-    }
-
-    /// Lista completa de cachés generales para Optimización general (usuario + sistema seguras).
-    pub fn default_general_cache_whitelist() -> Self {
-        let mut combined = Vec::new();
-        combined.extend(Self::user_light_cache_whitelist().roots);
-        combined.extend(Self::system_safe_cache_whitelist().roots);
-        Self::from_roots(&combined)
     }
 
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// Comprueba si `candidate` coincide exactamente con alguna raíz protegida de la lista blanca.
+    pub fn is_root(&self, candidate: &Path) -> bool {
+        let ext = to_extended_win32_path(candidate);
+        let lower = ext
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        self.roots_lower.iter().any(|r| r == &lower)
+    }
+
+    /// Vía rápida segura para elementos enumerados directamente bajo `self.roots[root_idx]`
+    /// durante un recorrido que ya validó `!is_reparse_point` en cada ancestro.
+    /// Evita llamadas redundantes a `fs::canonicalize` por archivo manteniendo el 100 % de las garantías.
+    pub fn is_safe_walked_descendant(&self, root_idx: usize, candidate: &Path) -> bool {
+        let Some(root) = self.roots.get(root_idx) else {
+            return false;
+        };
+        let Some(root_lower) = self.roots_lower.get(root_idx) else {
+            return false;
+        };
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        let ext = to_extended_win32_path(candidate);
+        let ext_lower = ext
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        if ext_lower.len() <= root_lower.len() + 1 {
+            return false;
+        }
+        if !ext_lower.starts_with(root_lower.as_str())
+            || ext_lower.as_bytes().get(root_lower.len()) != Some(&b'\\')
+        {
+            return false;
+        }
+        if is_reparse_point(&ext) || is_protected_relative(root, &ext) {
+            return false;
+        }
+        true
     }
 
     /// Valida estrictamente que `candidate` es seguro para lectura/eliminación dentro de la lista blanca.
@@ -327,16 +416,22 @@ mod tests {
         let wl = SafeWhitelist::from_roots(std::slice::from_ref(&safe_root));
 
         assert!(wl.is_safe_target(&safe_file));
+        assert!(wl.is_safe_walked_descendant(0, &safe_file));
         assert!(!wl.is_safe_target(&safe_root));
+        assert!(!wl.is_safe_walked_descendant(0, &safe_root));
         assert!(!wl.is_safe_target(&safe_root.join("..\\OutsideProtected\\precious.txt")));
+        assert!(!wl.is_safe_walked_descendant(0, &safe_root.join("..\\OutsideProtected\\precious.txt")));
         assert!(!wl.is_safe_target(&outside_file));
+        assert!(!wl.is_safe_walked_descendant(0, &outside_file));
         assert!(!wl.is_safe_target(&gpu_file));
+        assert!(!wl.is_safe_walked_descendant(0, &gpu_file));
         assert!(!wl.is_safe_target(&d3d_file));
         assert!(!wl.is_safe_target(&dump_file));
 
         if junction_path.exists() {
             assert!(is_reparse_point(&junction_path));
             assert!(!wl.is_safe_target(&junction_path));
+            assert!(!wl.is_safe_walked_descendant(0, &junction_path));
             assert!(!wl.is_safe_target(&junction_path.join("precious.txt")));
             let _ = Command::new("cmd.exe")
                 .args(["/C", "rmdir", &junction_path.to_string_lossy()])
@@ -363,5 +458,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn system_safe_cache_whitelist_excludes_delivery_optimization_and_extends_long_paths() {
+        let sys_wl = SafeWhitelist::system_safe_cache_whitelist();
+        for r in sys_wl.roots() {
+            let low = r.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !low.contains("deliveryoptimization"),
+                "system_safe_cache_whitelist must not touch Windows Update DeliveryOptimization: {low}"
+            );
+            assert!(
+                !low.contains("softwaredistribution"),
+                "system_safe_cache_whitelist must not touch SoftwareDistribution: {low}"
+            );
+        }
+
+        let long_path = PathBuf::from(format!(
+            r"C:\Temp\{}\deep_file.tmp",
+            "segment_long_0123456789\\".repeat(12)
+        ));
+        assert!(long_path.to_string_lossy().len() > 260);
+        let ext = to_extended_win32_path(&long_path);
+        assert!(ext.to_string_lossy().starts_with(r"\\?\C:\Temp\"));
+        assert_eq!(to_extended_win32_path(&ext), ext);
+        // Rutas con traversal no deben recibir prefijo extendido
+        let traversal = PathBuf::from(r"C:\Temp\..\Windows\System32");
+        assert!(!to_extended_win32_path(&traversal)
+            .to_string_lossy()
+            .starts_with(r"\\?\"));
     }
 }

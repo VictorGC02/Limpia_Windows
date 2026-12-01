@@ -4,17 +4,103 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+};
 
-use crate::core::safety::{is_protected_relative, is_reparse_point, SafeWhitelist};
+use crate::core::safety::{
+    is_protected_relative, is_reparse_point, to_extended_win32_path, SafeWhitelist,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct CleanStats {
     pub affected_files: usize,
     pub affected_dirs: usize,
-    pub skipped_protected_or_recent: usize,
+    pub skipped_recent: usize,
+    pub skipped_protected: usize,
     pub skipped_locked: usize,
     pub bytes_total: u64,
     pub cancelled: bool,
+}
+
+impl CleanStats {
+    pub fn skipped_non_locked(&self) -> usize {
+        self.skipped_recent + self.skipped_protected
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CleanExecOptions<'a> {
+    pub max_threads_override: Option<usize>,
+    pub skip_readonly_retry_subpaths: &'a [String],
+    pub prioritize_subpaths: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileDeleteOutcome {
+    Deleted,
+    Locked,
+    ProtectedOrDenied,
+}
+
+fn is_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+/// Elimina un temporal elegible (ya validado por `SafeWhitelist` y sin reparse points).
+/// Verifica `!is_reparse_point` sobre cada archivo individual justo antes de `fs::remove_file`
+/// y de `SetFileAttributesW` (inmunidad frente a *file symlinks*).
+/// Si falla por `ERROR_ACCESS_DENIED (5)` debido únicamente al bit `FILE_ATTRIBUTE_READONLY`,
+/// retira ese atributo y reintenta una sola vez salvo que la subruta esté en modo *fast-skip*.
+fn remove_eligible_temp_file(path: &Path, allow_readonly_retry: bool) -> FileDeleteOutcome {
+    let ext = to_extended_win32_path(path);
+    if is_reparse_point(&ext) {
+        return FileDeleteOutcome::ProtectedOrDenied;
+    }
+    match fs::remove_file(&ext) {
+        Ok(()) => FileDeleteOutcome::Deleted,
+        Err(err) => {
+            if is_sharing_or_lock_error(&err) {
+                return FileDeleteOutcome::Locked;
+            }
+            if allow_readonly_retry && err.raw_os_error() == Some(5) {
+                let mut wide: Vec<u16> =
+                    ext.as_os_str().to_string_lossy().encode_utf16().collect();
+                wide.push(0);
+                let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+                if attrs != INVALID_FILE_ATTRIBUTES
+                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                    && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0
+                {
+                    let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+                    let safe_attrs = if cleared == 0 {
+                        FILE_ATTRIBUTE_NORMAL.0
+                    } else {
+                        cleared
+                    };
+                    let set_ok = unsafe {
+                        SetFileAttributesW(
+                            PCWSTR(wide.as_ptr()),
+                            FILE_FLAGS_AND_ATTRIBUTES(safe_attrs),
+                        )
+                        .is_ok()
+                    };
+                    if set_ok {
+                        return match fs::remove_file(&ext) {
+                            Ok(()) => FileDeleteOutcome::Deleted,
+                            Err(retry_err) if is_sharing_or_lock_error(&retry_err) => {
+                                FileDeleteOutcome::Locked
+                            }
+                            Err(_) => FileDeleteOutcome::ProtectedOrDenied,
+                        };
+                    }
+                }
+            }
+            FileDeleteOutcome::ProtectedOrDenied
+        }
+    }
 }
 
 /// Motivos objetivos de corrupción física o estructural para localización limpia en `i18n.rs`.
@@ -135,10 +221,11 @@ pub fn compute_optimal_threads_for_mode(
     }
 }
 
-fn with_dedicated_pool<T, F>(
+fn with_dedicated_pool_override<T, F>(
     cpu_load_pct: f32,
     estimated_items: usize,
     background_mode: bool,
+    max_threads_override: Option<usize>,
     f: F,
 ) -> T
 where
@@ -148,8 +235,15 @@ where
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let threads =
+    let base_threads =
         compute_optimal_threads_for_mode(logical, cpu_load_pct, estimated_items, background_mode);
+    let threads = match max_threads_override {
+        Some(cap) => base_threads.min(cap.max(1)).max(1),
+        None => base_threads,
+    };
+    if threads <= 1 || estimated_items < 24 {
+        return f();
+    }
     if let Ok(pool) = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|idx| format!("limpia-worker-{idx}"))
@@ -161,9 +255,9 @@ where
     }
 }
 
-/// Limpieza paralela segura con `rayon::ThreadPool` dedicado, validación estricta de lista blanca,
-/// bloqueo de reparse points (symlinks/junctions), limitación dinámica en segundo plano,
-/// sub-progreso real opcional y cancelación atómica.
+/// Limpieza paralela segura con `rayon::ThreadPool` dedicado, soporte de rutas largas `\\?\`,
+/// retirada controlada de `ReadOnly`, poda *bottom-up* de subcarpetas vacías, validación estricta
+/// de lista blanca, bloqueo de reparse points (symlinks/junctions) y cancelación atómica.
 #[cfg(test)]
 pub fn clean_directories_parallel(
     whitelist: &SafeWhitelist,
@@ -184,6 +278,7 @@ pub fn clean_directories_parallel(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn clean_directories_parallel_with_progress(
     whitelist: &SafeWhitelist,
@@ -194,6 +289,29 @@ pub fn clean_directories_parallel_with_progress(
     background_mode: &AtomicBool,
     progress_cb: Option<&(dyn Fn(f64) + Sync)>,
 ) -> CleanStats {
+    clean_directories_parallel_with_options(
+        whitelist,
+        min_age_hours,
+        simulation_mode,
+        cpu_load_pct,
+        cancel,
+        background_mode,
+        progress_cb,
+        &CleanExecOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn clean_directories_parallel_with_options(
+    whitelist: &SafeWhitelist,
+    min_age_hours: u64,
+    simulation_mode: bool,
+    cpu_load_pct: f32,
+    cancel: &AtomicBool,
+    background_mode: &AtomicBool,
+    progress_cb: Option<&(dyn Fn(f64) + Sync)>,
+    options: &CleanExecOptions<'_>,
+) -> CleanStats {
     let mut stats = CleanStats::default();
     if whitelist.roots().is_empty() {
         return stats;
@@ -203,30 +321,31 @@ pub fn clean_directories_parallel_with_progress(
         .checked_sub(Duration::from_secs(min_age_hours.saturating_mul(3600)))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    let mut files = Vec::with_capacity(4096);
-    let mut dirs = Vec::with_capacity(512);
-    let mut skipped_walk = 0usize;
+    let mut files: Vec<(usize, PathBuf)> = Vec::with_capacity(2048);
+    let mut dirs: Vec<(usize, PathBuf, usize)> = Vec::with_capacity(256);
+    let mut skipped_protected_walk = 0usize;
     let mut walked = 0usize;
 
-    // Fase 1: Recorrido iterativo seguro sin seguir jamás reparse points
-    for root in whitelist.roots() {
+    // Fase 1: Recorrido iterativo seguro con prefijo extendido \\?\ sin seguir jamás reparse points
+    for (root_idx, root) in whitelist.roots().iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             stats.cancelled = true;
             return stats;
         }
-        if !root.is_dir() || is_reparse_point(root) {
-            skipped_walk += 1;
+        let ext_root = to_extended_win32_path(root);
+        if !ext_root.is_dir() || is_reparse_point(&ext_root) {
+            skipped_protected_walk += 1;
             continue;
         }
 
-        let mut stack = vec![root.clone()];
-        while let Some(cur) = stack.pop() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(ext_root, 0)];
+        while let Some((cur, depth)) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 stats.cancelled = true;
                 return stats;
             }
-            if cur != *root && (is_reparse_point(&cur) || is_protected_relative(root, &cur)) {
-                skipped_walk += 1;
+            if depth > 0 && (is_reparse_point(&cur) || is_protected_relative(root, &cur)) {
+                skipped_protected_walk += 1;
                 continue;
             }
             let Ok(rd) = fs::read_dir(&cur) else {
@@ -241,102 +360,138 @@ pub fn clean_directories_parallel_with_progress(
                 if walked.is_multiple_of(256) && background_mode.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                let path = entry.path();
+                let path = to_extended_win32_path(&entry.path());
                 if is_reparse_point(&path) || is_protected_relative(root, &path) {
-                    skipped_walk += 1;
+                    skipped_protected_walk += 1;
                     continue;
                 }
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
                 if ft.is_symlink() {
-                    skipped_walk += 1;
+                    skipped_protected_walk += 1;
                 } else if ft.is_dir() {
-                    dirs.push(path.clone());
-                    stack.push(path);
+                    let next_depth = depth + 1;
+                    dirs.push((root_idx, path.clone(), next_depth));
+                    stack.push((path, next_depth));
                 } else if ft.is_file() {
-                    files.push(path);
+                    files.push((root_idx, path));
                 }
             }
         }
     }
 
-    // Fase 2: Procesamiento paralelo con Rayon comprobando cancelación, segundo plano y lista blanca
+    // Si el motor adaptativo solicita priorizar subrutas con menor contención primero
+    if options.prioritize_subpaths && !options.skip_readonly_retry_subpaths.is_empty() && files.len() > 1 {
+        files.sort_by_key(|(_, path)| {
+            let low = path.to_string_lossy().to_ascii_lowercase();
+            let contended = options
+                .skip_readonly_retry_subpaths
+                .iter()
+                .any(|sub| !sub.is_empty() && low.contains(sub.as_str()));
+            if contended { 1u8 } else { 0u8 }
+        });
+    }
+
+    // Fase 2: Procesamiento paralelo con Rayon (o secuencial si el lote es pequeño / 1 hilo)
     let affected_files = AtomicUsize::new(0);
-    let skipped_prot = AtomicUsize::new(skipped_walk);
+    let skipped_recent = AtomicUsize::new(0);
+    let skipped_protected = AtomicUsize::new(skipped_protected_walk);
     let skipped_locked = AtomicUsize::new(0);
     let processed_files = AtomicUsize::new(0);
     let bytes_total = AtomicU64::new(0);
     let total_files_count = files.len().max(1);
 
     let bg_now = background_mode.load(Ordering::Relaxed);
-    with_dedicated_pool(cpu_load_pct, files.len(), bg_now, || {
-        files.par_chunks(64).for_each(|chunk| {
-            for file in chunk {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if !whitelist.is_safe_target(file) {
-                    skipped_prot.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(file) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    skipped_prot.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if min_age_hours > 0 {
-                    if let Ok(mtime) = meta.modified() {
-                        if mtime > cutoff {
-                            skipped_prot.fetch_add(1, Ordering::Relaxed);
-                            continue;
+    let skip_retry_subpaths = options.skip_readonly_retry_subpaths;
+    with_dedicated_pool_override(
+        cpu_load_pct,
+        files.len(),
+        bg_now,
+        options.max_threads_override,
+        || {
+            files.par_chunks(64).for_each(|chunk| {
+                for (root_idx, file) in chunk {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !whitelist.is_safe_walked_descendant(*root_idx, file) {
+                        skipped_protected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(file) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        skipped_protected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if min_age_hours > 0 {
+                        if let Ok(mtime) = meta.modified() {
+                            if mtime > cutoff {
+                                skipped_recent.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                    }
+                    let len = meta.len();
+                    if simulation_mode {
+                        affected_files.fetch_add(1, Ordering::Relaxed);
+                        bytes_total.fetch_add(len, Ordering::Relaxed);
+                    } else {
+                        let allow_ro_retry = if skip_retry_subpaths.is_empty() {
+                            true
+                        } else {
+                            let low = file.to_string_lossy().to_ascii_lowercase();
+                            !skip_retry_subpaths
+                                .iter()
+                                .any(|sub| !sub.is_empty() && low.contains(sub.as_str()))
+                        };
+                        match remove_eligible_temp_file(file, allow_ro_retry) {
+                            FileDeleteOutcome::Deleted => {
+                                affected_files.fetch_add(1, Ordering::Relaxed);
+                                bytes_total.fetch_add(len, Ordering::Relaxed);
+                            }
+                            FileDeleteOutcome::Locked => {
+                                skipped_locked.fetch_add(1, Ordering::Relaxed);
+                            }
+                            FileDeleteOutcome::ProtectedOrDenied => {
+                                skipped_protected.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
-                let len = meta.len();
-                if simulation_mode {
-                    affected_files.fetch_add(1, Ordering::Relaxed);
-                    bytes_total.fetch_add(len, Ordering::Relaxed);
-                } else {
-                    match fs::remove_file(file) {
-                        Ok(()) => {
-                            affected_files.fetch_add(1, Ordering::Relaxed);
-                            bytes_total.fetch_add(len, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            skipped_locked.fetch_add(1, Ordering::Relaxed);
-                        }
+                let done = processed_files.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                if let Some(cb) = progress_cb {
+                    if total_files_count >= 128 {
+                        cb((done as f64 / total_files_count as f64).clamp(0.05, 0.96));
                     }
                 }
-            }
-            let done = processed_files.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-            if let Some(cb) = progress_cb {
-                if total_files_count >= 128 {
-                    cb((done as f64 / total_files_count as f64).clamp(0.05, 0.96));
+                if background_mode.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-            }
-            if background_mode.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
-    });
+            });
+        },
+    );
 
     if cancel.load(Ordering::Relaxed) {
         stats.cancelled = true;
         stats.affected_files = affected_files.load(Ordering::Relaxed);
-        stats.skipped_protected_or_recent = skipped_prot.load(Ordering::Relaxed);
+        stats.skipped_recent = skipped_recent.load(Ordering::Relaxed);
+        stats.skipped_protected = skipped_protected.load(Ordering::Relaxed);
         stats.skipped_locked = skipped_locked.load(Ordering::Relaxed);
         stats.bytes_total = bytes_total.load(Ordering::Relaxed);
         return stats;
     }
 
-    // Fase 3: Eliminar subdirectorios vacíos de mayor a menor profundidad (solo si !simulation_mode)
+    // Fase 3: Poda bottom-up de subdirectorios vacíos (profundidad descendente, nunca raíces ni reparse points)
     let mut affected_dirs = 0usize;
     if !simulation_mode && !dirs.is_empty() {
-        dirs.sort_by_key(|a| std::cmp::Reverse(a.as_os_str().len()));
-        for (idx, dir) in dirs.iter().enumerate() {
+        dirs.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.as_os_str().len().cmp(&a.1.as_os_str().len()))
+        });
+        for (idx, (root_idx, dir, _depth)) in dirs.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 stats.cancelled = true;
                 break;
@@ -344,7 +499,10 @@ pub fn clean_directories_parallel_with_progress(
             if idx % 128 == 0 && background_mode.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if whitelist.is_safe_target(dir) && fs::remove_dir(dir).is_ok() {
+            if !whitelist.is_root(dir)
+                && whitelist.is_safe_walked_descendant(*root_idx, dir)
+                && fs::remove_dir(dir).is_ok()
+            {
                 affected_dirs += 1;
             }
         }
@@ -352,7 +510,8 @@ pub fn clean_directories_parallel_with_progress(
 
     stats.affected_files = affected_files.load(Ordering::Relaxed);
     stats.affected_dirs = affected_dirs;
-    stats.skipped_protected_or_recent = skipped_prot.load(Ordering::Relaxed);
+    stats.skipped_recent = skipped_recent.load(Ordering::Relaxed);
+    stats.skipped_protected = skipped_protected.load(Ordering::Relaxed);
     stats.skipped_locked = skipped_locked.load(Ordering::Relaxed);
     stats.bytes_total = bytes_total.load(Ordering::Relaxed);
     stats
@@ -369,10 +528,11 @@ pub fn clean_matching_files_parallel(
     background_mode: &AtomicBool,
 ) -> CleanStats {
     let mut stats = CleanStats::default();
-    if !dir.is_dir() || is_reparse_point(dir) {
+    let ext_dir = to_extended_win32_path(dir);
+    if !ext_dir.is_dir() || is_reparse_point(&ext_dir) {
         return stats;
     }
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(rd) = fs::read_dir(&ext_dir) else {
         return stats;
     };
 
@@ -384,7 +544,7 @@ pub fn clean_matching_files_parallel(
         if idx % 64 == 0 && background_mode.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let path = entry.path();
+        let path = to_extended_win32_path(&entry.path());
         if !path.is_file() || !whitelist.is_safe_target(&path) {
             continue;
         }
@@ -402,13 +562,16 @@ pub fn clean_matching_files_parallel(
             stats.affected_files += 1;
             stats.bytes_total += len;
         } else {
-            match fs::remove_file(&path) {
-                Ok(()) => {
+            match remove_eligible_temp_file(&path, true) {
+                FileDeleteOutcome::Deleted => {
                     stats.affected_files += 1;
                     stats.bytes_total += len;
                 }
-                Err(_) => {
+                FileDeleteOutcome::Locked => {
                     stats.skipped_locked += 1;
+                }
+                FileDeleteOutcome::ProtectedOrDenied => {
+                    stats.skipped_protected += 1;
                 }
             }
         }
@@ -527,13 +690,35 @@ fn is_dev_project_or_sdk_dir(dir: &Path) -> bool {
     false
 }
 
-/// Escáner paralelo v2 de solo lectura para detectar corrupción física/estructural real en archivos personales (T12).
+/// Escáner paralelo v2 de solo lectura para detectar corrupción física/estructural real en archivos personales (T10).
+#[cfg(test)]
 pub fn scan_personal_files_parallel(
     roots: &[ScanRoot],
     extra_excludes: &[String],
     cpu_load_pct: f32,
     cancel: &AtomicBool,
     background_mode: &AtomicBool,
+    progress_cb: Option<&(dyn Fn(f64) + Sync)>,
+) -> IntegrityScanSummary {
+    scan_personal_files_parallel_with_threads(
+        roots,
+        extra_excludes,
+        cpu_load_pct,
+        cancel,
+        background_mode,
+        None,
+        progress_cb,
+    )
+}
+
+/// Variante con límite opcional de hilos recomendado por el motor adaptativo (`DefensiveLowImpact` / `FastIoPool`).
+pub fn scan_personal_files_parallel_with_threads(
+    roots: &[ScanRoot],
+    extra_excludes: &[String],
+    cpu_load_pct: f32,
+    cancel: &AtomicBool,
+    background_mode: &AtomicBool,
+    max_threads_override: Option<usize>,
     progress_cb: Option<&(dyn Fn(f64) + Sync)>,
 ) -> IntegrityScanSummary {
     let mut candidates = Vec::new();
@@ -599,8 +784,12 @@ pub fn scan_personal_files_parallel(
     let skipped_locked = AtomicUsize::new(0);
     let cand_total = candidates.len().max(1);
     let bg_now = background_mode.load(Ordering::Relaxed);
-    let corrupt: Vec<CorruptFileEntry> =
-        with_dedicated_pool(cpu_load_pct, candidates.len(), bg_now, || {
+    let corrupt: Vec<CorruptFileEntry> = with_dedicated_pool_override(
+        cpu_load_pct,
+        candidates.len(),
+        bg_now,
+        max_threads_override,
+        || {
             candidates
                 .par_chunks(32)
                 .flat_map_iter(|chunk| {
@@ -1281,6 +1470,92 @@ mod tests {
             Some(CorruptReason::InvalidMediaHeader)
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hardened_cleaner_handles_readonly_long_paths_bottom_up_pruning_and_exact_stats() {
+        let base = std::env::temp_dir().join("limpia_win_test_hardened_v130");
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("TempRoot");
+        let outside = base.join("OutsideJunctionTarget");
+        fs::create_dir_all(root.join("level1\\level2\\level3")).unwrap();
+        fs::create_dir_all(root.join("NV_Cache")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Archivo temporal elegible con atributo FILE_ATTRIBUTE_READONLY
+        let ro_file = root.join("level1\\level2\\level3\\readonly_temp.tmp");
+        fs::write(&ro_file, vec![7u8; 512]).unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        // 2. Ruta larga (> 260 caracteres) bajo \\?\
+        let mut deep_dir = to_extended_win32_path(&root);
+        for i in 0..8 {
+            deep_dir = deep_dir.join(format!("long_nested_folder_segment_{i:02}_abcdef0123456789"));
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        let long_file = deep_dir.join("deep_payload.tmp");
+        assert!(
+            long_file.to_string_lossy().len() > 260,
+            "Expected path > 260 chars, got {}",
+            long_file.to_string_lossy().len()
+        );
+        fs::write(&long_file, vec![9u8; 256]).unwrap();
+
+        // 3. Archivo protegido (shader GPU) y junction externa
+        let gpu_file = root.join("NV_Cache\\shader.bin");
+        fs::write(&gpu_file, b"gpu_shader_keep").unwrap();
+        let outside_file = outside.join("precious.txt");
+        fs::write(&outside_file, b"keep_outside").unwrap();
+        let junction = root.join("junc_link");
+        let _ = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let wl = SafeWhitelist::from_roots(std::slice::from_ref(&root));
+        let cancel = AtomicBool::new(false);
+        let bg = AtomicBool::new(false);
+
+        // Primero probar ventana de antigüedad (min_age_hours = 12): archivos recién creados -> skipped_recent
+        let recent_pass = clean_directories_parallel(&wl, 12, false, 15.0, &cancel, &bg);
+        assert_eq!(recent_pass.affected_files, 0);
+        assert_eq!(recent_pass.skipped_recent, 2);
+        assert!(recent_pass.skipped_protected >= 1);
+        assert!(ro_file.exists() && long_file.exists());
+
+        // Ahora limpieza real sin ventana de edad: borra ReadOnly + ruta >260 + poda subcarpetas bottom-up
+        let stats = clean_directories_parallel(&wl, 0, false, 15.0, &cancel, &bg);
+        assert!(!stats.cancelled);
+        assert_eq!(stats.affected_files, 2);
+        assert_eq!(stats.bytes_total, 768);
+        assert!(
+            stats.affected_dirs >= 11,
+            "Expected bottom-up pruning of level1..3 + 8 long dirs, got {}",
+            stats.affected_dirs
+        );
+        assert_eq!(stats.skipped_recent, 0);
+        assert!(stats.skipped_protected >= 1);
+        assert!(!ro_file.exists());
+        assert!(!long_file.exists());
+        assert!(root.exists(), "Root directory must never be deleted");
+        assert!(gpu_file.exists(), "Protected GPU shader must survive");
+        assert!(outside_file.exists(), "Junction target must never be touched");
+
+        if junction.exists() {
+            let _ = Command::new("cmd.exe")
+                .args(["/C", "rmdir", &junction.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

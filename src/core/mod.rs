@@ -1,6 +1,8 @@
+pub mod adaptive;
 pub mod cleaner;
 pub mod safety;
 pub mod tasks;
+pub mod updater;
 
 pub use cleaner::CorruptReason;
 pub use tasks::{

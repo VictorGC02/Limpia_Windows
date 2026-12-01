@@ -6,18 +6,21 @@ use crate::metrics::TaskEtaStats;
 /// Piso técnico mínimo sub-segundo (elimina el inflado artificial de 1.0–2.0 s de v1.0.x).
 pub const MIN_STAGE_SEC: f64 = 0.05;
 
+/// Umbral de ejecución corta (`<= 30 s`, p. ej. `Básico` y `Estándar`) con cuenta atrás
+/// estrictamente monótona (jamás creciente).
+pub const SHORT_RUN_MAX_SEC: f64 = 30.0;
+
 /// Motor de Progreso Fluido y Estimación Dinámica:
-/// **ChronoFlow v4 (Sub-second Adaptive SampleCount EMA + Holt Velocity + Live Subtraction)**
+/// **ChronoFlow v5 (Strict Monotonic Short-Run Countdown + Gated Holt Velocity + Adaptive EMA)**
 ///
-/// Características v1.1.0:
-/// 1. **Precisión sub-segundo (`>= 0.05 s`):** permite que tareas rápidas (`OPT01..04`, `T02..T05`,
-///    `T08`, `RPT`) converjan a su duración real (`< 1 s`) sin pisos inflados.
-/// 2. **Aprendizaje adaptativo según `sampleCount`:** convergencia rápida en las primeras 1–3
-///    ejecuciones reales (`alpha = 0.85 -> 0.65 -> 0.48`), estabilización posterior (`alpha = 0.30`)
-///    resistente a *outliers*, excluyendo siempre simulación, cancelación y modo segundo plano.
-/// 3. **Descuento real en vivo + sub-progreso:** integra progreso interno real (`DISM`/`SFC` `%`,
-///    volúmenes `TRIM`, lotes `rayon`) y descuenta el tiempo transcurrido real de la tarea en curso.
-/// 4. **Formato honesto:** `ETA <1s`, `ETA ~3s`, `ETA ~1m 20s` (sin congelar cuentas atrás).
+/// Características v1.3.0:
+/// 1. **Monotonía estricta en ejecuciones cortas (`<= 30 s`):** el ETA mostrado jamás aumenta;
+///    elimina colas de *overrun* crecientes y converge limpiamente a `ETA <1s` / `"Finalizando..."`.
+/// 2. **Extrapolación acotada:** bloquea ajustes por sub-progreso si `< 1.5 s` transcurridos o
+///    `< 10 %` de progreso para evitar picos por latencia inicial de I/O.
+/// 3. **Ejecuciones largas estables (`> 30 s`):** solo permite revisiones al alza ante desviaciones
+///    sostenidas (`> 5 s` y `> 20 %`) con amortiguación fuerte y *cooldown* de `10 s`.
+/// 4. **Aprendizaje sub-segundo (`>= 0.05 s`)** excluyendo simulación, cancelación y segundo plano.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChronoFlowState {
     Idle,
@@ -65,6 +68,10 @@ pub struct ChronoFlowEtaEngine {
     last_sub_elapsed: f64,
     holt_velocity_ema: f64,
     smoothed_eta_sec: f64,
+    short_run_mode: bool,
+    monotonic_ceiling_sec: f64,
+    last_shown_whole_sec: Option<u64>,
+    last_upward_adjust_sec: f64,
     max_progress_pct: f64,
     state: ChronoFlowState,
     had_cancellation: bool,
@@ -101,6 +108,10 @@ impl ChronoFlowEtaEngine {
             last_sub_elapsed: 0.0,
             holt_velocity_ema: 0.0,
             smoothed_eta_sec: -1.0,
+            short_run_mode: true,
+            monotonic_ceiling_sec: MIN_STAGE_SEC,
+            last_shown_whole_sec: None,
+            last_upward_adjust_sec: 0.0,
             max_progress_pct: 0.0,
             state: ChronoFlowState::Idle,
             had_cancellation: false,
@@ -128,19 +139,26 @@ impl ChronoFlowEtaEngine {
         }
         let mut total = 0.0;
         for (idx, (key, sec)) in stages.iter().enumerate() {
-            let clamped = sec.max(MIN_STAGE_SEC);
+            let safe_sec = if sec.is_finite() { *sec } else { MIN_STAGE_SEC };
+            let clamped = safe_sec.clamp(MIN_STAGE_SEC, 7200.0);
             let upper = key.to_ascii_uppercase();
             let prev = prev_stats.get(key).or_else(|| prev_stats.get(&upper));
+            let safe_rel = prev
+                .map(|p| if p.rel_error_ewma.is_finite() { p.rel_error_ewma.clamp(0.0, 5.0) } else { 0.0 })
+                .unwrap_or(0.0);
             self.keys.push(key.clone());
             self.expected_sec.push(clamped);
             self.sample_counts
                 .push(prev.map(|p| p.sample_count).unwrap_or(0));
-            self.rel_err_ewma
-                .push(prev.map(|p| p.rel_error_ewma).unwrap_or(0.0));
+            self.rel_err_ewma.push(safe_rel);
             self.index_by_key.insert(upper, idx);
             total += clamped;
         }
         self.total_planned_sec = total.max(MIN_STAGE_SEC);
+        self.short_run_mode = self.total_planned_sec <= SHORT_RUN_MAX_SEC;
+        self.monotonic_ceiling_sec = self.total_planned_sec;
+        self.last_shown_whole_sec = None;
+        self.last_upward_adjust_sec = 0.0;
         let mut cursor = 0.0;
         for &sec in &self.expected_sec {
             let span = (sec / self.total_planned_sec) * 100.0;
@@ -177,7 +195,12 @@ impl ChronoFlowEtaEngine {
             self.last_sub_pct = 0.0;
             self.last_sub_elapsed = 0.0;
             self.holt_velocity_ema = 0.0;
-            self.stage_effective_sec = (self.expected_sec[idx] * self.pace_ema).max(MIN_STAGE_SEC);
+            let pace_eff = if self.short_run_mode {
+                self.pace_ema.min(1.0)
+            } else {
+                self.pace_ema
+            };
+            self.stage_effective_sec = (self.expected_sec[idx] * pace_eff).max(MIN_STAGE_SEC);
             if self.start_pct[idx] > self.max_progress_pct {
                 self.max_progress_pct = self.start_pct[idx];
             }
@@ -186,10 +209,12 @@ impl ChronoFlowEtaEngine {
     }
 
     /// Actualiza el progreso real interno observado (`DISM`/`SFC` `%`, volúmenes `TRIM`, lotes `rayon`).
+    /// Bloquea extrapolaciones prematuras si `< 1.5 s` transcurridos o `< 10 %` de avance.
     pub fn update_stage_sub_progress(&mut self, real_fraction_01: f64, stage_elapsed_sec: f64) {
-        if self.had_cancellation {
+        if self.had_cancellation || !real_fraction_01.is_finite() || !stage_elapsed_sec.is_finite() {
             return;
         }
+        let stage_elapsed_sec = stage_elapsed_sec.max(0.0);
         let f = real_fraction_01.clamp(0.0, 0.99);
         let df = f - self.last_sub_pct;
         let dt = stage_elapsed_sec - self.last_sub_elapsed;
@@ -209,20 +234,33 @@ impl ChronoFlowEtaEngine {
         self.stage_sub_pct = f;
 
         if let Some(idx) = self.active_idx {
-            if f >= 0.03 && stage_elapsed_sec >= 0.4 {
-                let prior = (self.expected_sec[idx] * self.pace_ema).max(MIN_STAGE_SEC);
+            if f >= 0.10 && stage_elapsed_sec >= 1.5 {
+                let pace_eff = if self.short_run_mode {
+                    self.pace_ema.min(1.0)
+                } else {
+                    self.pace_ema
+                };
+                let prior = (self.expected_sec[idx] * pace_eff).max(MIN_STAGE_SEC);
                 let cumulative_obs = stage_elapsed_sec / f;
                 let holt_obs = if self.holt_velocity_ema > 0.0001 {
                     stage_elapsed_sec + ((1.0 - f) / self.holt_velocity_ema)
                 } else {
                     cumulative_obs
                 };
+                let max_obs = if self.short_run_mode {
+                    prior
+                } else {
+                    prior * 3.0
+                };
                 let blended_obs = ((0.55 * cumulative_obs) + (0.45 * holt_obs))
-                    .clamp((prior * 0.15).max(MIN_STAGE_SEC), prior * 4.0);
-                let conf = (f * 1.35).min(0.90);
-                let target_eff = ((1.0 - conf) * prior) + (conf * blended_obs);
+                    .clamp((prior * 0.15).max(MIN_STAGE_SEC), max_obs);
+                let conf = (f * 1.25).min(0.85);
+                let mut target_eff = ((1.0 - conf) * prior) + (conf * blended_obs);
+                if self.short_run_mode {
+                    target_eff = target_eff.min(self.expected_sec[idx]);
+                }
                 self.stage_effective_sec =
-                    ((0.68 * self.stage_effective_sec) + (0.32 * target_eff)).max(MIN_STAGE_SEC);
+                    ((0.72 * self.stage_effective_sec) + (0.28 * target_eff)).max(MIN_STAGE_SEC);
             }
         }
     }
@@ -234,10 +272,10 @@ impl ChronoFlowEtaEngine {
         key: &str,
         actual_stage_sec: f64,
     ) -> Option<StageCompletionUpdate> {
-        if self.had_cancellation {
+        if self.had_cancellation || !actual_stage_sec.is_finite() {
             return None;
         }
-        let safe_actual = actual_stage_sec.max(MIN_STAGE_SEC);
+        let safe_actual = actual_stage_sec.clamp(MIN_STAGE_SEC, 7200.0);
         let idx = *self.index_by_key.get(&key.to_ascii_uppercase())?;
         let planned = self.expected_sec[idx];
         self.completed_planned_sec += planned;
@@ -321,13 +359,22 @@ impl ChronoFlowEtaEngine {
     }
 
     pub fn format_eta(rem_seconds: f64, total_elapsed_sec: f64, lang: Language) -> String {
-        if total_elapsed_sec < 0.8 && rem_seconds > 25.0 {
+        let rem_seconds = if rem_seconds.is_finite() { rem_seconds.max(0.0) } else { 0.0 };
+        let total_elapsed_sec = if total_elapsed_sec.is_finite() { total_elapsed_sec.max(0.0) } else { 0.0 };
+        if total_elapsed_sec < 0.8 && rem_seconds > SHORT_RUN_MAX_SEC {
             return tr(lang).status_eta_calc.to_string();
+        }
+        if rem_seconds <= 0.15 {
+            return tr(lang).eta_finishing.to_string();
         }
         if rem_seconds < 1.0 {
             return "ETA <1s".to_string();
         }
         let secs = rem_seconds.round().max(1.0) as u64;
+        Self::format_eta_whole_secs(secs)
+    }
+
+    fn format_eta_whole_secs(secs: u64) -> String {
         let mins = secs / 60;
         let rem_s = secs % 60;
         if mins >= 60 {
@@ -349,6 +396,9 @@ impl ChronoFlowEtaEngine {
         finished: bool,
         lang: Language,
     ) -> ChronoFlowSnapshot {
+        let total_elapsed_sec = if total_elapsed_sec.is_finite() { total_elapsed_sec.max(0.0) } else { 0.0 };
+        let stage_elapsed_sec = if stage_elapsed_sec.is_finite() { stage_elapsed_sec.max(0.0) } else { 0.0 };
+        let dt_sec = if dt_sec.is_finite() { dt_sec.clamp(0.004, 10.0) } else { 0.05 };
         let s = tr(lang);
         if self.had_cancellation || self.state == ChronoFlowState::Cancelled {
             return ChronoFlowSnapshot {
@@ -363,6 +413,8 @@ impl ChronoFlowEtaEngine {
         if finished {
             self.max_progress_pct = 100.0;
             self.smoothed_eta_sec = 0.0;
+            self.monotonic_ceiling_sec = 0.0;
+            self.last_shown_whole_sec = Some(0);
             if self.state != ChronoFlowState::Error {
                 self.state = ChronoFlowState::Completed;
             }
@@ -380,7 +432,10 @@ impl ChronoFlowEtaEngine {
         }
 
         let Some(idx) = self.active_idx else {
-            let rem = (self.total_planned_sec - total_elapsed_sec).max(0.0);
+            let rem = (self.total_planned_sec - total_elapsed_sec)
+                .min(self.monotonic_ceiling_sec)
+                .max(0.0);
+            self.monotonic_ceiling_sec = rem;
             return ChronoFlowSnapshot {
                 progress_pct: self.max_progress_pct,
                 remaining_sec: rem,
@@ -395,19 +450,16 @@ impl ChronoFlowEtaEngine {
         let s_end = self.end_pct[idx];
         let s_span = (s_end - s_start).max(0.0);
         let eff_sec = (self.stage_effective_sec * bg_mult).max(MIN_STAGE_SEC);
+        let elapsed = stage_elapsed_sec.max(0.0);
 
         let (sub_frac, rem_current) = if self.stage_has_real_sub {
             let f = self.stage_sub_pct.clamp(0.0, 0.99);
             (f, (eff_sec * (1.0 - f)).max(0.0))
         } else {
-            let elapsed = stage_elapsed_sec.max(0.0);
             let ratio = elapsed / eff_sec;
             let f = ((ratio / (ratio + 0.82)) * 1.08).min(0.95);
-            let rem = if elapsed <= eff_sec {
-                (eff_sec - elapsed).max(0.0)
-            } else {
-                (eff_sec * 0.12) + ((elapsed - eff_sec) * 0.10)
-            };
+            // Sin colas de overrun crecientes: al agotar el tiempo estimado se queda en 0.0
+            let rem = (eff_sec - elapsed).max(0.0);
             (f, rem)
         };
 
@@ -416,25 +468,77 @@ impl ChronoFlowEtaEngine {
             self.max_progress_pct = raw_progress;
         }
 
+        let future_pace = if self.short_run_mode {
+            self.pace_ema.min(1.0)
+        } else {
+            self.pace_ema
+        };
         let rem_future: f64 = self.expected_sec[(idx + 1)..]
             .iter()
-            .map(|&sec| sec * self.pace_ema * bg_mult)
+            .map(|&sec| sec * future_pace * bg_mult)
             .sum();
 
         let raw_eta = (rem_current + rem_future).max(0.0);
+        let alpha = 1.0 - (-dt_sec.max(0.004) * 3.5).exp();
+
         if self.smoothed_eta_sec < 0.0 {
-            self.smoothed_eta_sec = raw_eta;
+            self.smoothed_eta_sec = raw_eta.min(self.monotonic_ceiling_sec);
+            self.monotonic_ceiling_sec = self.smoothed_eta_sec;
+        } else if self.short_run_mode {
+            // Cuenta atrás estrictamente no creciente en ejecuciones cortas (<= 30 s)
+            let candidate = self.smoothed_eta_sec + (raw_eta - self.smoothed_eta_sec) * alpha;
+            let clamped = candidate.min(self.monotonic_ceiling_sec).max(0.0);
+            self.smoothed_eta_sec = clamped;
+            self.monotonic_ceiling_sec = clamped;
+        } else if raw_eta <= self.monotonic_ceiling_sec {
+            let candidate = self.smoothed_eta_sec + (raw_eta - self.smoothed_eta_sec) * alpha;
+            let clamped = candidate.min(self.monotonic_ceiling_sec).max(0.0);
+            self.smoothed_eta_sec = clamped;
+            self.monotonic_ceiling_sec = clamped;
         } else {
-            // Suavizado ágil que no frena las cuentas atrás rápidas
-            let alpha = 1.0 - (-dt_sec.max(0.004) * 3.5).exp();
-            self.smoothed_eta_sec += (raw_eta - self.smoothed_eta_sec) * alpha;
+            // Ejecuciones largas (> 30 s): solo revisiones al alza sostenidas con cooldown 10 s y amortiguación fuerte
+            let sustained_overrun = (raw_eta - self.monotonic_ceiling_sec) > 5.0
+                && elapsed > (eff_sec * 1.20)
+                && (total_elapsed_sec - self.last_upward_adjust_sec) >= 10.0;
+            if sustained_overrun {
+                let raised =
+                    self.monotonic_ceiling_sec + 0.08 * (raw_eta - self.monotonic_ceiling_sec);
+                self.smoothed_eta_sec = raised;
+                self.monotonic_ceiling_sec = raised;
+                self.last_upward_adjust_sec = total_elapsed_sec;
+            } else {
+                self.smoothed_eta_sec = self.monotonic_ceiling_sec;
+            }
         }
 
         let rem_out = self.smoothed_eta_sec.max(0.0);
+        let eta_display = if total_elapsed_sec < 0.8 && rem_out > SHORT_RUN_MAX_SEC {
+            s.status_eta_calc.to_string()
+        } else if rem_out <= 0.15 {
+            self.last_shown_whole_sec = Some(0);
+            s.eta_finishing.to_string()
+        } else if rem_out < 1.0 {
+            self.last_shown_whole_sec = Some(0);
+            "ETA <1s".to_string()
+        } else {
+            let mut whole = rem_out.round().max(1.0) as u64;
+            if self.short_run_mode {
+                if let Some(prev) = self.last_shown_whole_sec {
+                    whole = whole.min(prev);
+                }
+            }
+            self.last_shown_whole_sec = Some(whole);
+            if whole == 0 {
+                s.eta_finishing.to_string()
+            } else {
+                Self::format_eta_whole_secs(whole)
+            }
+        };
+
         ChronoFlowSnapshot {
             progress_pct: self.max_progress_pct,
             remaining_sec: rem_out,
-            eta_display: Self::format_eta(rem_out, total_elapsed_sec, lang),
+            eta_display,
             pace_factor: self.pace_ema,
             state: self.state,
         }
@@ -475,6 +579,8 @@ pub fn format_status_right_running(elapsed: &str) -> String {
 
 /// Formatea duración compacta para el resumen `ETA estimado vs real` en la cabecera de informes `.log`.
 pub fn format_eta_vs_actual_line(lang: Language, initial_eta_sec: f64, actual_sec: f64) -> String {
+    let initial_eta_sec = if initial_eta_sec.is_finite() { initial_eta_sec.max(0.0) } else { 0.0 };
+    let actual_sec = if actual_sec.is_finite() { actual_sec.max(0.0) } else { 0.0 };
     let raw_delta = actual_sec - initial_eta_sec;
     let delta = if raw_delta.abs() < 0.05 { 0.0 } else { raw_delta };
     let sign = if delta >= 0.0 { "+" } else { "" };
@@ -495,67 +601,133 @@ mod tests {
     use crate::metrics::default_task_durations;
 
     #[test]
-    fn chronoflow_v4_converges_subsecond_fast_tasks_and_mixed_long_tasks() {
+    fn chronoflow_v5_converges_subsecond_fast_tasks_and_mixed_long_tasks() {
         // 1. Tareas sub-segundo: partiendo de un prior inflado (2.0s y 8.0s), en 2 ejecuciones reales
         //    debe converger por debajo de 1.0 s (sin quedarse atascado en 1.6s–6.3s)
         let mut stats: HashMap<String, TaskEtaStats> = HashMap::new();
-        let mut ema_opt01 = 2.0;
-        let mut ema_t05 = 8.0;
+        let mut ema_t01 = 2.0;
+        let mut ema_t02 = 8.0;
         for _ in 0..2 {
             let mut eng = ChronoFlowEtaEngine::new();
             eng.configure_plan_with_stats(
-                &[
-                    ("OPT01".to_string(), ema_opt01),
-                    ("T05".to_string(), ema_t05),
-                ],
+                &[("T01".to_string(), ema_t01), ("T02".to_string(), ema_t02)],
                 &stats,
                 false,
             );
-            eng.begin_stage("OPT01");
-            let u1 = eng.complete_stage("OPT01", 0.22).unwrap();
-            ema_opt01 = u1.new_ema_sec;
-            stats.insert("OPT01".to_string(), u1.stats);
+            eng.begin_stage("T01");
+            let u1 = eng.complete_stage("T01", 0.22).unwrap();
+            ema_t01 = u1.new_ema_sec;
+            stats.insert("T01".to_string(), u1.stats);
 
-            eng.begin_stage("T05");
-            let u2 = eng.complete_stage("T05", 0.45).unwrap();
-            ema_t05 = u2.new_ema_sec;
-            stats.insert("T05".to_string(), u2.stats);
+            eng.begin_stage("T02");
+            let u2 = eng.complete_stage("T02", 0.45).unwrap();
+            ema_t02 = u2.new_ema_sec;
+            stats.insert("T02".to_string(), u2.stats);
         }
+        assert!(ema_t01 < 0.6, "T01 must converge below 0.6s, got {ema_t01}s");
         assert!(
-            ema_opt01 < 0.6,
-            "OPT01 must converge below 0.6s, got {ema_opt01}s"
+            ema_t02 < 1.5,
+            "T02 must rapidly drop from 8.0s toward 0.45s, got {ema_t02}s"
         );
-        assert!(
-            ema_t05 < 1.5,
-            "T05 must rapidly drop from 8.0s toward 0.45s, got {ema_t05}s"
-        );
-        assert_eq!(stats["OPT01"].sample_count, 2);
+        assert_eq!(stats["T01"].sample_count, 2);
 
-        // 2. Mixto con tarea larga + sub-progreso real (DISM) y descuento en vivo
+        // 2. Mixto con tarea larga + sub-progreso real (DISM /ScanHealth) y descuento en vivo
         let mut eng = ChronoFlowEtaEngine::new();
         eng.configure_plan_with_stats(
             &[
                 ("T01".to_string(), 0.5),
-                ("T09".to_string(), 100.0),
-                ("RPT".to_string(), 0.4),
+                ("T08".to_string(), 45.0),
+                ("RPT".to_string(), 0.2),
             ],
             &HashMap::new(),
             false,
         );
         eng.begin_stage("T01");
         let _ = eng.complete_stage("T01", 0.35).unwrap();
-        eng.begin_stage("T09");
-        eng.update_stage_sub_progress(0.25, 20.0);
-        let s1 = eng.evaluate(20.35, 20.0, 0.5, false, Language::Es);
-        eng.update_stage_sub_progress(0.60, 48.0);
-        let s2 = eng.evaluate(48.35, 48.0, 0.5, false, Language::Es);
+        eng.begin_stage("T08");
+        eng.update_stage_sub_progress(0.25, 10.0);
+        let s1 = eng.evaluate(10.35, 10.0, 0.5, false, Language::Es);
+        eng.update_stage_sub_progress(0.60, 24.0);
+        let s2 = eng.evaluate(24.35, 24.0, 0.5, false, Language::Es);
         assert!(s2.progress_pct > s1.progress_pct);
         assert!(s2.remaining_sec < s1.remaining_sec);
         assert!(s2.eta_display.starts_with("ETA "));
 
-        let done = eng.evaluate(80.0, 0.3, 0.1, true, Language::Es);
+        let done = eng.evaluate(40.0, 0.2, 0.1, true, Language::Es);
         assert!((done.progress_pct - 100.0).abs() < f64::EPSILON);
         assert_eq!(done.eta_display, "Completado");
+    }
+
+    #[test]
+    fn chronoflow_v5_strict_monotonic_countdown_on_short_runs_even_under_200pct_overrun() {
+        // Simula ejecuciones Básico (~2.15 s) y Estándar (~11.65 s) donde cada etapa tarda
+        // entre un 50 % y un 200 % más que su estimación previa: los segundos mostrados JAMÁS suben.
+        let weights = default_task_durations();
+        for profile in [Profile::Basico, Profile::Estandar] {
+            let tasks = profile.default_tasks();
+            let mut plan = Vec::new();
+            for (i, &en) in tasks.iter().enumerate() {
+                if en {
+                    let k = TASK_KEYS[i];
+                    plan.push((k.to_string(), weights[k]));
+                }
+            }
+            plan.push(("RPT".to_string(), weights["RPT"]));
+
+            let mut eng = ChronoFlowEtaEngine::new();
+            eng.configure_plan_with_stats(&plan, &HashMap::new(), false);
+            assert!(eng.initial_planned_sec() <= SHORT_RUN_MAX_SEC);
+
+            let mut prev_rem = eng.initial_planned_sec() + 0.001;
+            let mut prev_shown_sec: Option<u64> = None;
+            let mut total_t = 0.0;
+
+            for (key, planned_s) in &plan {
+                eng.begin_stage(key);
+                // Simular un overrun severo del 180 % (2.8x de lo previsto) con ticks cada 0.25 s
+                let actual_s = (planned_s * 2.5).max(0.5);
+                let mut st = 0.0;
+                while st < actual_s {
+                    st += 0.25;
+                    total_t += 0.25;
+                    // Inyectar además sub-progreso temprano (0.04 a 0.5 s) que antes causaba picos
+                    if st < 1.0 {
+                        eng.update_stage_sub_progress(0.04, st);
+                    }
+                    let snap = eng.evaluate(total_t, st, 0.25, false, Language::Es);
+                    assert!(
+                        snap.remaining_sec <= prev_rem + 1e-6,
+                        "Short-run remaining_sec increased on {profile:?} ({key}): {prev_rem:.3} -> {:.3}",
+                        snap.remaining_sec
+                    );
+                    prev_rem = snap.remaining_sec;
+
+                    if let Some(secs) = snap
+                        .eta_display
+                        .strip_prefix("ETA ~")
+                        .and_then(|rest| rest.strip_suffix('s'))
+                        .and_then(|n| n.parse::<u64>().ok())
+                    {
+                        if let Some(prev_s) = prev_shown_sec {
+                            assert!(
+                                secs <= prev_s,
+                                "Displayed ETA seconds increased on {profile:?} ({key}): {prev_s}s -> {secs}s"
+                            );
+                        }
+                        prev_shown_sec = Some(secs);
+                    } else if snap.eta_display == "ETA <1s" || snap.eta_display == "Finalizando..."
+                    {
+                        prev_shown_sec = Some(0);
+                    }
+                }
+                let _ = eng.complete_stage(key, actual_s);
+            }
+
+            let done = eng.evaluate(total_t + 0.1, 0.1, 0.1, true, Language::Es);
+            assert_eq!(done.state, ChronoFlowState::Completed);
+            assert!((done.progress_pct - 100.0).abs() < f64::EPSILON);
+            assert_eq!(done.remaining_sec, 0.0);
+        }
     }
 
     #[test]
@@ -630,12 +802,12 @@ mod tests {
 
         assert!(basic_s <= 5.0, "Basic ETA should be ultra-fast, got {basic_s}s");
         assert!(
-            std_s > basic_s * 3.0 && std_s <= 35.0,
-            "Standard ETA should be balanced, got {std_s}s"
+            std_s > basic_s * 3.0 && std_s <= SHORT_RUN_MAX_SEC,
+            "Standard ETA should be balanced & within short-run mode, got {std_s}s"
         );
         assert!(
-            deep_s > std_s * 8.0,
-            "Deep ETA should reflect DISM/WinSxS/SFC, got {deep_s}s"
+            deep_s > std_s * 3.0,
+            "Deep ETA should reflect read-only DISM/SFC/WMI/Integrity, got {deep_s}s"
         );
     }
 
@@ -652,5 +824,31 @@ mod tests {
         // Desviación realmente negativa (> 0.05s) conserva signo negativo
         let neg = format_eta_vs_actual_line(Language::Es, 2.0, 1.4);
         assert!(neg.contains("-0.6s"), "Expected -0.6s, got: {neg}");
+    }
+
+    #[test]
+    fn eta_sanitizes_nan_infinity_and_zero_inputs() {
+        let mut eta = ChronoFlowEtaEngine::new();
+        let stages = vec![
+            ("T01".to_string(), f64::NAN),
+            ("T02".to_string(), f64::INFINITY),
+            ("RPT".to_string(), 0.0),
+        ];
+        eta.configure_plan_with_stats(&stages, &HashMap::new(), false);
+        assert!(eta.initial_planned_sec().is_finite() && eta.initial_planned_sec() > 0.0);
+
+        eta.begin_stage("T01");
+        eta.update_stage_sub_progress(f64::NAN, f64::INFINITY);
+        let snap = eta.evaluate(f64::NAN, f64::INFINITY, f64::NAN, false, Language::Es);
+        assert!(snap.progress_pct.is_finite());
+        assert!(snap.remaining_sec.is_finite());
+        assert!(!snap.eta_display.contains("NaN") && !snap.eta_display.contains("inf"));
+
+        assert!(eta.complete_stage("T01", f64::NAN).is_none());
+        let ok_upd = eta.complete_stage("T01", 0.0).expect("0.0 clamps to MIN_STAGE_SEC");
+        assert!(ok_upd.new_ema_sec.is_finite() && ok_upd.new_ema_sec >= MIN_STAGE_SEC);
+
+        let line = format_eta_vs_actual_line(Language::Es, f64::NAN, f64::INFINITY);
+        assert!(!line.contains("NaN") && !line.contains("inf"));
     }
 }

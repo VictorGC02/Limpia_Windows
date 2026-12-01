@@ -2,6 +2,7 @@ pub mod layout;
 pub mod renderer;
 pub mod state;
 pub mod theme;
+pub mod tray;
 
 use std::fs;
 use std::path::Path;
@@ -29,13 +30,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
     ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_OK,
     MINMAXINFO, MSG, PM_REMOVE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::changelog::load_embedded_changelog;
+use crate::core::adaptive::{
+    current_epoch_sec, record_health_refresh_snapshot, record_run_completion, AdaptiveLiveContext,
+};
+use crate::core::updater::{
+    check_latest_release, open_release_url_in_browser, should_run_auto_update_check,
+    should_show_update_popup, simulated_update_version, UpdateCheckOutcome, UpdateCheckResult,
+};
 use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
     JobKind, LogLevel, Profile, RunOutcome, WorkerEvent, TASK_KEYS,
@@ -49,7 +57,7 @@ use crate::hardware::{
 };
 use crate::i18n::{
     fmt_cancelled_status, fmt_diag_exported, fmt_manual_refresh_status, fmt_smart_purge_result,
-    fmt_status_start_maint, fmt_status_start_opt, state_label, tr, LanguagePreference, LogMessage,
+    fmt_status_start_maint, profile_short, state_label, tr, LanguagePreference, LogMessage,
 };
 use crate::metrics::{
     current_timestamp_compact, current_timestamp_iso, revalidate_persisted_corrupt_files,
@@ -60,10 +68,14 @@ use crate::ui::layout::Layout;
 use crate::ui::renderer::D2DRenderer;
 use crate::ui::state::{
     ActionFlyoutKind, AppState, HitId, HwProbeMode, HwProbeResult, PawnIoModalStatus,
-    PendingAction, RunVisualState, ScrollDrag, ScrollKind,
+    PendingAction, RunVisualState, ScrollDrag, ScrollKind, UpdateCheckUiStatus,
+    VisualTelemetryDigest,
 };
 use crate::ui::theme::apply_dwm_window_theme;
-use crate::{APP_VERSION, WINDOW_CLASS, WINDOW_TITLE};
+use crate::ui::tray::{
+    TrayController, TrayState, IDM_TRAY_EXIT, IDM_TRAY_RESTORE, WM_APP_TRAY,
+};
+use crate::{APP_VERSION, WINDOW_CLASS, WINDOW_TITLE, WM_APP_RESTORE_FROM_TRAY};
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -74,6 +86,7 @@ struct AppWindow {
     state: AppState,
     renderer: D2DRenderer,
     layout: Layout,
+    tray: TrayController,
     width_px: u32,
     height_px: u32,
     tracking_mouse: bool,
@@ -89,10 +102,41 @@ impl AppWindow {
             state,
             renderer,
             layout,
+            tray: TrayController::new(),
             width_px: 1060,
             height_px: 820,
             tracking_mouse: false,
         })
+    }
+
+    fn build_adaptive_live_context(&self) -> AdaptiveLiveContext {
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        AdaptiveLiveContext {
+            logical_cpus,
+            cpu_pct: self.state.telemetry.cpu_sustained_pct,
+            disk_pct: self.state.telemetry.disk_active_pct.unwrap_or(0.0),
+            ram_pct: self.state.telemetry.ram_pct.unwrap_or(0.0),
+            cpu_temp_c: self.state.telemetry.cpu_temp_c,
+            ram_temp_c: self.state.telemetry.ram_temp_avg_c,
+            gpu_temp_c: self.state.telemetry.gpu_temp_c,
+            ssd_temp_c: self.state.telemetry.ssd_temp_c,
+            wu_active_conflict: false,
+            ..AdaptiveLiveContext::default()
+        }
+    }
+
+    fn current_tray_tooltip(&self) -> String {
+        let lang = self.state.lang();
+        TrayState::format_tooltip(
+            lang,
+            self.state.is_running(),
+            profile_short(lang, self.state.profile),
+            self.state.progress_target.round() as i32,
+            &self.state.eta_text,
+            self.tray.state.completed_while_hidden,
+        )
     }
 
     fn width_dip(&self) -> f32 {
@@ -167,6 +211,19 @@ impl AppWindow {
                 .clamp(0.0, self.state.flyout_max_scroll);
         }
 
+        if self.state.update_modal_open || self.state.update_tr.is_visible() {
+            self.state.update_max_scroll =
+                (l0.update_content_h - l0.update_notes_viewport.h).max(0.0);
+            self.state.update_scroll_target = self
+                .state
+                .update_scroll_target
+                .clamp(0.0, self.state.update_max_scroll);
+            self.state.update_scroll_y = self
+                .state
+                .update_scroll_y
+                .clamp(0.0, self.state.update_max_scroll);
+        }
+
         self.layout = Layout::compute(&self.state, w, h);
     }
 
@@ -177,9 +234,8 @@ impl AppWindow {
     }
 
     /// Hilo de telemetría en segundo plano (CPU, RAM, Disco, GPU y sensores térmicos):
-    /// - 1 Hz (1000 ms) mientras la ventana es visible para minimizar la carga de CPU manteniendo
-    ///   las lecturas actualizadas y fluidas.
-    /// - 0.5 Hz (2000 ms) automático al minimizar para consumo prácticamente nulo en segundo plano.
+    /// - 4 Hz (250 ms) mientras la ventana es visible (sin repintar Direct2D en idle gracias a huella diferencial).
+    /// - 0.5 Hz (2000 ms) automático al minimizar u ocultar en bandeja, sin despertar el hilo UI.
     fn spawn_telemetry_worker(&mut self) {
         let (tx, rx) = mpsc::channel();
         let trigger = Arc::new(AtomicBool::new(false));
@@ -228,11 +284,11 @@ impl AppWindow {
                         );
                     }
                 }
-                // Visible: 10 * 100 ms = 1000 ms (1 Hz) | Minimizada: 20 * 100 ms = 2000 ms (0.5 Hz)
-                let slices = if minimized_w.load(Ordering::Relaxed) {
-                    20
+                // Visible: 5 * 50 ms = 250 ms (4 Hz) | Minimizada/bandeja: 20 * 100 ms = 2000 ms (0.5 Hz)
+                let (slices, slice_ms) = if minimized_w.load(Ordering::Relaxed) {
+                    (20, 100)
                 } else {
-                    10
+                    (5, 50)
                 };
                 for _ in 0..slices {
                     if stop_w.load(Ordering::Relaxed)
@@ -245,7 +301,7 @@ impl AppWindow {
                         sampler.rediscover_ram_sensors();
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(slice_ms));
                 }
             }
         });
@@ -257,7 +313,7 @@ impl AppWindow {
         }
     }
 
-    /// Fuerza la reapertura de contadores PDH/IOCTL y un muestreo inmediato (tras `lodctr /r` en T11 o al pulsar `↻`).
+    /// Fuerza la reapertura de contadores PDH/IOCTL y un muestreo inmediato al pulsar `↻`.
     fn reinit_telemetry_counters_now(&self) {
         if let Some(reinit) = &self.state.telemetry_reinit_counters {
             reinit.store(true, Ordering::SeqCst);
@@ -283,6 +339,42 @@ impl AppWindow {
             }
         });
         self.invalidate();
+    }
+
+    fn spawn_update_check(&mut self, manual: bool) {
+        if self.state.update_rx.is_some() {
+            return;
+        }
+        let now = current_epoch_sec();
+        let sim_override = simulated_update_version().is_some();
+        if !manual
+            && !should_run_auto_update_check(
+                self.state.settings.auto_check_updates,
+                self.state.settings.last_update_check_epoch,
+                now,
+                sim_override,
+            )
+        {
+            return;
+        }
+        if manual {
+            self.state.update_check_status = UpdateCheckUiStatus::Checking;
+            self.invalidate();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.state.update_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = check_latest_release(APP_VERSION);
+            let _ = tx.send(UpdateCheckResult {
+                manual,
+                checked_epoch: now,
+                outcome,
+            });
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     fn spawn_hw_probe(&mut self, mode: HwProbeMode) {
@@ -376,7 +468,7 @@ impl AppWindow {
         self.invalidate();
     }
 
-    /// Confirmación automática ÚNICAMENTE para acciones profundas o de riesgo (Profundo / DISM / WinSxS / SFC).
+    /// Confirmación automática ÚNICAMENTE para acciones profundas (Profundo / DISM / SFC / T10).
     fn request_start_job(&mut self, action: PendingAction) {
         if self.state.is_running() {
             return;
@@ -387,7 +479,6 @@ impl AppWindow {
                 &self.state.tasks,
                 self.state.simulation_mode,
             ),
-            PendingAction::GeneralOpt => false,
         };
         if needs_confirm {
             self.state.confirm_pending = Some(action);
@@ -409,10 +500,13 @@ impl AppWindow {
         self.state.active_flyout = None;
         self.state.dev_error_test = false;
         self.state.background_mode = false;
+        self.state.last_elapsed_whole_sec = None;
 
         let sim = self.state.simulation_mode;
         let lang = self.state.lang();
         let s = tr(lang);
+        // Refresca predicciones adaptativas con la telemetría viva actual antes de armar el plan ETA
+        self.state.refresh_adaptive_predictions();
 
         let (kind, stages, start_status) = match action {
             PendingAction::Maintenance => {
@@ -432,14 +526,6 @@ impl AppWindow {
                     plan,
                     fmt_status_start_maint(lang, sim),
                 )
-            }
-            PendingAction::GeneralOpt => {
-                let keys = ["OPT01", "OPT02", "OPT03", "OPT04"];
-                let plan: Vec<(String, f64)> = keys
-                    .iter()
-                    .map(|&k| (k.to_string(), self.expected_stage_sec(k, sim)))
-                    .collect();
-                (JobKind::GeneralOpt, plan, fmt_status_start_opt(lang, sim))
             }
         };
 
@@ -491,6 +577,8 @@ impl AppWindow {
             integrity_exclude_dirs: self.state.settings.integrity_exclude_dirs.clone(),
             lang,
             paths: self.state.paths.clone(),
+            adaptive_live: self.build_adaptive_live_context(),
+            metrics_snapshot: Box::new(self.state.metrics.clone()),
         };
 
         let hwnd_raw = self.hwnd.0 as isize;
@@ -535,14 +623,53 @@ impl AppWindow {
             if let Some(min_flag) = &self.state.window_minimized {
                 min_flag.store(true, Ordering::Relaxed);
             }
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            let tip = self.current_tray_tooltip();
+            if !self.tray.hide_to_tray(self.hwnd, &tip) {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                }
             }
+            return;
         } else {
             self.state.status_text = s.status_background_off.to_string();
             self.state
                 .push_log_msg(LogLevel::Info, LogMessage::BackgroundModeOff);
         }
+        self.recompute_layout();
+        self.invalidate();
+    }
+
+    fn restore_from_system_tray(&mut self) {
+        self.tray.restore_from_tray(self.hwnd);
+        if self.state.background_mode {
+            self.state.background_mode = false;
+            if let Some(flag) = &self.state.background_flag {
+                flag.store(false, Ordering::SeqCst);
+            }
+            self.state.eta.set_background_mode(false);
+            if self.state.is_running() {
+                let s = tr(self.state.lang());
+                self.state.status_text = s.status_background_off.to_string();
+                self.state
+                    .push_log_msg(LogLevel::Info, LogMessage::BackgroundModeOff);
+            }
+        }
+        // Restaura siempre prioridad NORMAL_PRIORITY_CLASS al volver a primer plano
+        set_current_process_background_priority(false);
+        // Restaura cadencia normal de telemetría (4 Hz) y fuerza muestreo inmediato
+        if let Some(min_flag) = &self.state.window_minimized {
+            min_flag.store(false, Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.state.pending_update_popup_on_restore)
+            && self.state.update_available.is_some()
+            && !self.state.pawnio_modal_open
+            && self.state.confirm_pending.is_none()
+        {
+            self.state.update_modal_open = true;
+            self.state.update_scroll_y = 0.0;
+            self.state.update_scroll_target = 0.0;
+        }
+        self.trigger_telemetry_now();
         self.recompute_layout();
         self.invalidate();
     }
@@ -572,13 +699,7 @@ impl AppWindow {
     }
 
     fn expected_stage_sec(&self, key: &str, sim: bool) -> f64 {
-        let base = self
-            .state
-            .metrics
-            .task_durations_ema
-            .get(key)
-            .copied()
-            .unwrap_or(1.0);
+        let base = self.state.predicted_stage_sec(key);
         if sim {
             base.clamp(MIN_STAGE_SEC, 1.5)
         } else {
@@ -720,7 +841,11 @@ impl AppWindow {
             if next_alerts != prev_alerts {
                 self.state.refresh_health_evaluation();
             }
-            dirty = true;
+            let next_digest = VisualTelemetryDigest::from_state(&self.state);
+            if next_digest != self.state.last_visual_digest || self.state.needs_animation() {
+                self.state.last_visual_digest = next_digest;
+                dirty = true;
+            }
         }
 
         // 0B. Resultado de instalación opcional de PawnIO en hilo secundario (con recarga en caliente)
@@ -762,6 +887,64 @@ impl AppWindow {
                 }
             }
             dirty = true;
+        }
+
+        // 0C. Resultado del comprobador nativo de actualizaciones en hilo secundario
+        let update_done = if let Some(rx) = &self.state.update_rx {
+            rx.try_recv().ok()
+        } else {
+            None
+        };
+        if let Some(res) = update_done {
+            self.state.update_rx = None;
+            match res.outcome {
+                UpdateCheckOutcome::Available(info) => {
+                    if !info.simulated {
+                        self.state.settings.last_update_check_epoch = res.checked_epoch;
+                        let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                    }
+                    let should_open = should_show_update_popup(
+                        &info,
+                        APP_VERSION,
+                        self.state.settings.skipped_update_version.as_deref(),
+                        res.manual,
+                    );
+                    self.state.update_check_status =
+                        UpdateCheckUiStatus::Available(info.version.clone());
+                    self.state.update_available = Some(info);
+                    if should_open {
+                        self.state.update_badge_pending = true;
+                        if self.tray.state.hidden_in_tray {
+                            self.state.pending_update_popup_on_restore = true;
+                        } else if !self.state.pawnio_modal_open
+                            && self.state.confirm_pending.is_none()
+                        {
+                            if res.manual {
+                                self.state.options_open = false;
+                            }
+                            self.state.update_modal_open = true;
+                            self.state.update_scroll_y = 0.0;
+                            self.state.update_scroll_target = 0.0;
+                        }
+                    }
+                    dirty = true;
+                }
+                UpdateCheckOutcome::UpToDate { .. } => {
+                    self.state.settings.last_update_check_epoch = res.checked_epoch;
+                    let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                    self.state.update_badge_pending = false;
+                    if res.manual {
+                        self.state.update_check_status = UpdateCheckUiStatus::UpToDate;
+                        dirty = true;
+                    }
+                }
+                UpdateCheckOutcome::Failed(_) => {
+                    if res.manual {
+                        self.state.update_check_status = UpdateCheckUiStatus::Failed;
+                        dirty = true;
+                    }
+                }
+            }
         }
 
         // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
@@ -815,6 +998,15 @@ impl AppWindow {
                         .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
 
                     self.state.refresh_health_evaluation();
+                    if res.mode == HwProbeMode::Manual {
+                        let live_ctx = self.build_adaptive_live_context();
+                        record_health_refresh_snapshot(
+                            &self.state.paths.logs_dir,
+                            &mut self.state.metrics,
+                            &live_ctx,
+                        );
+                        self.state.refresh_adaptive_predictions();
+                    }
                     let _ = save_metrics(
                         &self.state.paths.metrics_path,
                         &mut self.state.metrics,
@@ -867,6 +1059,15 @@ impl AppWindow {
                         .session_hw
                         .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
                     self.state.refresh_health_evaluation();
+                    if res.mode == HwProbeMode::Manual {
+                        let live_ctx = self.build_adaptive_live_context();
+                        record_health_refresh_snapshot(
+                            &self.state.paths.logs_dir,
+                            &mut self.state.metrics,
+                            &live_ctx,
+                        );
+                        self.state.refresh_adaptive_predictions();
+                    }
                     let _ = save_metrics(
                         &self.state.paths.metrics_path,
                         &mut self.state.metrics,
@@ -919,6 +1120,14 @@ impl AppWindow {
                             st_txt
                         };
                     }
+                    if self.tray.state.hidden_in_tray {
+                        let total_sec = self.state.run_started_at.elapsed().as_secs_f64();
+                        let snap = self.state.eta.evaluate(total_sec, 0.0, 0.25, false, lang);
+                        self.state.progress_target = snap.progress_pct as f32;
+                        self.state.eta_text = snap.eta_display;
+                        let tip = self.current_tray_tooltip();
+                        self.tray.update_tooltip_throttled(self.hwnd, &tip);
+                    }
                 }
                 WorkerEvent::StageSubProgress {
                     tool,
@@ -929,6 +1138,16 @@ impl AppWindow {
                     self.state.active_tool_sub = display;
                     self.state.has_real_sub_progress = true;
                     self.state.stage_sub_pct = fraction_01;
+                    if self.tray.state.hidden_in_tray {
+                        let total_sec = self.state.run_started_at.elapsed().as_secs_f64();
+                        let stage_sec = self.state.stage_started_at.elapsed().as_secs_f64();
+                        self.state.eta.update_stage_sub_progress(fraction_01, stage_sec);
+                        let snap = self.state.eta.evaluate(total_sec, stage_sec, 0.25, false, lang);
+                        self.state.progress_target = snap.progress_pct as f32;
+                        self.state.eta_text = snap.eta_display;
+                        let tip = self.current_tray_tooltip();
+                        self.tray.update_tooltip_throttled(self.hwnd, &tip);
+                    }
                 }
                 WorkerEvent::StageComplete { key, actual_sec } => {
                     if let Some(upd) = self.state.eta.complete_stage(&key, actual_sec) {
@@ -952,6 +1171,8 @@ impl AppWindow {
                     }
                 }
                 WorkerEvent::Finished(outcome) => {
+                    let was_background_run =
+                        self.state.background_mode || self.tray.state.hidden_in_tray;
                     self.state.worker_rx = None;
                     self.state.cancel_flag = None;
                     self.state.background_flag = None;
@@ -1027,6 +1248,7 @@ impl AppWindow {
                                 .session_hw
                                 .apply_to_metrics(&self.state.telemetry, &mut self.state.metrics);
 
+                            let profile_label_for_adaptive = metrics_update.profile_label.clone();
                             if self.state.eta.should_persist_ema() {
                                 let abs_err = (metrics_update.actual_sec
                                     - metrics_update.initial_eta_sec)
@@ -1051,6 +1273,19 @@ impl AppWindow {
                             }
 
                             self.state.refresh_health_evaluation();
+                            let live_ctx = self.build_adaptive_live_context();
+                            record_run_completion(
+                                &self.state.paths.logs_dir,
+                                &mut self.state.metrics,
+                                &live_ctx,
+                                &profile_label_for_adaptive,
+                                &metrics_update.adaptive_plan,
+                                &metrics_update.adaptive_task_telemetry,
+                                metrics_update.actual_sec,
+                                self.state.simulation_mode,
+                                false,
+                                was_background_run,
+                            );
                             if !self.state.simulation_mode {
                                 let _ = save_metrics(
                                     &self.state.paths.metrics_path,
@@ -1058,10 +1293,7 @@ impl AppWindow {
                                     lang,
                                 );
                             }
-                            // Si se ejecutó T11 (`lodctr /r`), reabrimos automáticamente PDH/IOCTL en telemetría
-                            if metrics_update.ran_t11_counters {
-                                self.reinit_telemetry_counters_now();
-                            }
+                            self.state.refresh_adaptive_predictions();
 
                             if had_errors {
                                 self.state.run_state = RunVisualState::Error;
@@ -1092,7 +1324,24 @@ impl AppWindow {
                             } else {
                                 elapsed_label
                             };
-                            if self.state.settings.notify_on_complete {
+                            if self.tray.state.hidden_in_tray {
+                                if let Some(done_tip) =
+                                    self.tray.state.mark_completed_in_tray(lang, Instant::now())
+                                {
+                                    if self.state.settings.notify_on_complete {
+                                        self.tray.show_completion_balloon(
+                                            self.hwnd,
+                                            s.app_title,
+                                            &done_tip,
+                                        );
+                                        unsafe {
+                                            let _ = MessageBeep(MB_OK);
+                                        }
+                                    } else {
+                                        self.tray.force_tooltip(self.hwnd, &done_tip);
+                                    }
+                                }
+                            } else if self.state.settings.notify_on_complete {
                                 unsafe {
                                     let _ = MessageBeep(MB_OK);
                                 }
@@ -1105,12 +1354,17 @@ impl AppWindow {
 
         if dirty {
             self.recompute_layout();
-            self.invalidate();
+            if !self.tray.state.should_suppress_render() {
+                self.invalidate();
+            }
         }
     }
 
     /// Avanza animaciones con delta-time real (QPC, hasta 240 Hz) y renderiza directamente.
     fn on_anim_frame(&mut self, dt_sec: f32) {
+        if self.tray.state.should_suppress_render() {
+            return;
+        }
         if self.state.is_running() {
             let lang = self.state.lang();
             let total_sec = self.state.run_started_at.elapsed().as_secs_f64();
@@ -1128,9 +1382,14 @@ impl AppWindow {
             // ETA único exclusivamente en la barra de progreso
             self.state.eta_text = snap.eta_display;
 
-            let mins = (total_sec as u64) / 60;
-            let secs = (total_sec as u64) % 60;
-            let elapsed = format!("{mins:02}:{secs:02}");
+            let whole_sec = total_sec as u64;
+            if self.state.last_elapsed_whole_sec != Some(whole_sec) {
+                self.state.last_elapsed_whole_sec = Some(whole_sec);
+                let mins = whole_sec / 60;
+                let secs = whole_sec % 60;
+                let elapsed = format!("{mins:02}:{secs:02}");
+                self.state.status_right_text = format_status_right_running(&elapsed);
+            }
             let stage_lbl = self
                 .state
                 .current_stage
@@ -1148,7 +1407,6 @@ impl AppWindow {
                 &self.state.active_tool_name,
                 &self.state.active_tool_sub,
             );
-            self.state.status_right_text = format_status_right_running(&elapsed);
         }
 
         if self.state.advance_animations(dt_sec) {
@@ -1290,6 +1548,7 @@ impl AppWindow {
             ScrollKind::Log => self.layout.log_scrollbar_thumb,
             ScrollKind::Changelog => self.layout.changelog_scrollbar_thumb,
             ScrollKind::Flyout => self.layout.action_flyout_scrollbar_thumb,
+            ScrollKind::UpdateNotes => self.layout.update_scrollbar_thumb,
         };
         let grab_offset_y = (dip_y - thumb.y).clamp(0.0, thumb.h.max(1.0));
         self.state.drag_scroll = Some(ScrollDrag { kind, grab_offset_y });
@@ -1341,6 +1600,15 @@ impl AppWindow {
                 self.state.flyout_scroll_y = pos;
                 self.state.flyout_scroll_target = pos;
             }
+            ScrollKind::UpdateNotes => {
+                let track = self.layout.update_scrollbar_track;
+                let thumb = self.layout.update_scrollbar_thumb;
+                let travel = (track.h - thumb.h).max(1.0);
+                let frac = ((dip_y - drag.grab_offset_y - track.y) / travel).clamp(0.0, 1.0);
+                let pos = frac * self.state.update_max_scroll;
+                self.state.update_scroll_y = pos;
+                self.state.update_scroll_target = pos;
+            }
         }
         self.recompute_layout();
         self.invalidate();
@@ -1378,6 +1646,13 @@ impl AppWindow {
                 let frac = ((dip_y - track.y - thumb.h * 0.5) / travel).clamp(0.0, 1.0);
                 self.state.flyout_scroll_target = frac * self.state.flyout_max_scroll;
             }
+            ScrollKind::UpdateNotes => {
+                let track = self.layout.update_scrollbar_track;
+                let thumb = self.layout.update_scrollbar_thumb;
+                let travel = (track.h - thumb.h).max(1.0);
+                let frac = ((dip_y - track.y - thumb.h * 0.5) / travel).clamp(0.0, 1.0);
+                self.state.update_scroll_target = frac * self.state.update_max_scroll;
+            }
         }
         self.invalidate();
     }
@@ -1397,7 +1672,9 @@ impl AppWindow {
             | HitId::ChangelogScrollThumb
             | HitId::ChangelogScrollTrack
             | HitId::ActionFlyoutScrollThumb
-            | HitId::ActionFlyoutScrollTrack => {}
+            | HitId::ActionFlyoutScrollTrack
+            | HitId::UpdateScrollThumb
+            | HitId::UpdateScrollTrack => {}
             HitId::HealthActionMenu => {
                 self.state.open_flyout(ActionFlyoutKind::Health);
                 self.recompute_layout();
@@ -1530,16 +1807,13 @@ impl AppWindow {
                 self.recompute_layout();
                 self.invalidate();
             }
-            HitId::BtnOptimize => {
-                self.request_start_job(PendingAction::GeneralOpt);
-            }
             HitId::ToggleTasks => {
                 self.state.tasks_expanded = !self.state.tasks_expanded;
                 self.recompute_layout();
                 self.invalidate();
             }
             HitId::TaskCheck(i) => {
-                if !self.state.is_running() && i < 12 {
+                if !self.state.is_running() && i < 10 {
                     self.state.tasks[i] = !self.state.tasks[i];
                     self.invalidate();
                 }
@@ -1564,7 +1838,8 @@ impl AppWindow {
             HitId::OptionsCardBody
             | HitId::ConfirmCardBody
             | HitId::ChangelogCardBody
-            | HitId::PawnIoCardBody => {}
+            | HitId::PawnIoCardBody
+            | HitId::UpdateCardBody => {}
             HitId::OptionsClose | HitId::OptionsScrim => {
                 self.state.options_open = false;
                 self.recompute_layout();
@@ -1580,6 +1855,28 @@ impl AppWindow {
                 self.state.settings.notify_on_complete = !self.state.settings.notify_on_complete;
                 let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
                 self.invalidate();
+            }
+            HitId::OptAutoCheckUpdates => {
+                self.state.settings.auto_check_updates = !self.state.settings.auto_check_updates;
+                let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                self.invalidate();
+            }
+            HitId::OptCheckUpdates => {
+                if self.state.update_available.is_some()
+                    && matches!(
+                        self.state.update_check_status,
+                        UpdateCheckUiStatus::Available(_)
+                    )
+                {
+                    self.state.options_open = false;
+                    self.state.update_modal_open = true;
+                    self.state.update_scroll_y = 0.0;
+                    self.state.update_scroll_target = 0.0;
+                    self.recompute_layout();
+                    self.invalidate();
+                } else {
+                    self.spawn_update_check(true);
+                }
             }
             HitId::OptPurgeLogs => match smart_purge_artifacts(&self.state.paths.logs_dir) {
                 Ok(rep) => {
@@ -1650,12 +1947,47 @@ impl AppWindow {
             HitId::PawnIoInstall => {
                 self.start_pawnio_install();
             }
+            // Update Available Modal
+            HitId::UpdateClose | HitId::UpdateLater | HitId::UpdateScrim => {
+                self.state.update_modal_open = false;
+                if self.state.update_available.is_some() {
+                    self.state.update_badge_pending = true;
+                }
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::UpdateSkip => {
+                if let Some(rel) = &self.state.update_available {
+                    self.state.settings.skipped_update_version = Some(rel.version.clone());
+                    let _ = save_settings(&self.state.paths.settings_path, &self.state.settings);
+                }
+                self.state.update_badge_pending = false;
+                self.state.update_modal_open = false;
+                self.recompute_layout();
+                self.invalidate();
+            }
+            HitId::UpdateDownload => {
+                if let Some(rel) = &self.state.update_available {
+                    let _ = open_release_url_in_browser(&rel.html_url);
+                }
+                self.state.update_modal_open = false;
+                self.recompute_layout();
+                self.invalidate();
+            }
         }
     }
 
     /// Gestión de rueda del ratón sin bloqueos con encadenado al límite y scroll cinético a 240 Hz.
     fn handle_mouse_wheel(&mut self, px_dip: f32, py_dip: f32, delta: i16) {
         let step = -(f32::from(delta) / 120.0) * 58.0;
+        if self.state.update_modal_open {
+            if self.state.update_max_scroll > 0.5 {
+                self.state.update_scroll_target = (self.state.update_scroll_target + step)
+                    .clamp(0.0, self.state.update_max_scroll);
+                self.invalidate();
+            }
+            return;
+        }
         if self.state.changelog_open {
             if self.state.changelog_max_scroll > 0.5 {
                 self.state.changelog_scroll_target = (self.state.changelog_scroll_target + step)
@@ -1884,7 +2216,10 @@ pub fn run_app() -> Result<()> {
         let is_animating = unsafe {
             let minimized = IsIconic(hwnd).as_bool();
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppWindow;
-            !minimized && !ptr.is_null() && (*ptr).state.needs_animation()
+            !minimized
+                && !ptr.is_null()
+                && !(*ptr).tray.state.should_suppress_render()
+                && (*ptr).state.needs_animation()
         };
 
         if !is_animating {
@@ -1929,7 +2264,10 @@ pub fn run_app() -> Result<()> {
                     break;
                 }
                 (*ptr).on_anim_frame(dt_sec);
-                if !IsIconic(hwnd).as_bool() && (*ptr).state.needs_animation() {
+                if !IsIconic(hwnd).as_bool()
+                    && !(*ptr).tray.state.should_suppress_render()
+                    && (*ptr).state.needs_animation()
+                {
                     let flushed = DwmFlush();
                     if flushed.is_err() || frame_start.elapsed() < Duration::from_micros(3800) {
                         let min_frame = Duration::from_micros(4166);
@@ -1977,6 +2315,7 @@ unsafe extern "system" fn wnd_proc(
             app.recompute_layout();
             app.spawn_telemetry_worker();
             app.spawn_hw_probe(HwProbeMode::Boot);
+            app.spawn_update_check(false);
 
             let boxed = Box::new(app);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
@@ -1989,6 +2328,11 @@ unsafe extern "system" fn wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let app = &mut *ptr;
+
+    if msg != 0 && msg == app.tray.taskbar_created_msg() {
+        app.tray.on_taskbar_created(hwnd);
+        return LRESULT(0);
+    }
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -2089,11 +2433,13 @@ unsafe extern "system" fn wnd_proc(
                         | HitId::ChangelogScrim
                         | HitId::ActionFlyoutScrim
                         | HitId::PawnIoScrim
+                        | HitId::UpdateScrim
                         | HitId::OptionsCardBody
                         | HitId::ConfirmCardBody
                         | HitId::ChangelogCardBody
                         | HitId::ActionFlyoutBody
-                        | HitId::PawnIoCardBody,
+                        | HitId::PawnIoCardBody
+                        | HitId::UpdateCardBody,
                     )
                     | None => IDC_ARROW,
                     Some(_) => IDC_HAND,
@@ -2139,6 +2485,10 @@ unsafe extern "system" fn wnd_proc(
                     app.start_scrollbar_drag(ScrollKind::Flyout, dip_y);
                     return LRESULT(0);
                 }
+                Some(HitId::UpdateScrollThumb) => {
+                    app.start_scrollbar_drag(ScrollKind::UpdateNotes, dip_y);
+                    return LRESULT(0);
+                }
                 Some(HitId::PageScrollTrack) => {
                     app.jump_scrollbar_track(ScrollKind::Page, dip_y);
                     return LRESULT(0);
@@ -2153,6 +2503,10 @@ unsafe extern "system" fn wnd_proc(
                 }
                 Some(HitId::ActionFlyoutScrollTrack) => {
                     app.jump_scrollbar_track(ScrollKind::Flyout, dip_y);
+                    return LRESULT(0);
+                }
+                Some(HitId::UpdateScrollTrack) => {
+                    app.jump_scrollbar_track(ScrollKind::UpdateNotes, dip_y);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2215,6 +2569,13 @@ unsafe extern "system" fn wnd_proc(
                     app.state.confirm_pending = None;
                     app.recompute_layout();
                     app.invalidate();
+                } else if app.state.update_modal_open {
+                    app.state.update_modal_open = false;
+                    if app.state.update_available.is_some() {
+                        app.state.update_badge_pending = true;
+                    }
+                    app.recompute_layout();
+                    app.invalidate();
                 } else if app.state.pawnio_modal_open && !app.state.pawnio_install_busy {
                     app.state.pawnio_modal_open = false;
                     let _ = save_settings(&app.state.paths.settings_path, &app.state.settings);
@@ -2245,6 +2606,39 @@ unsafe extern "system" fn wnd_proc(
             app.drain_background_channels();
             LRESULT(0)
         }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 as u32) & 0xFFFF;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    app.restore_from_system_tray();
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    if let Some(cmd) = app.tray.show_context_menu(hwnd, app.state.lang()) {
+                        match cmd {
+                            IDM_TRAY_RESTORE => app.restore_from_system_tray(),
+                            IDM_TRAY_EXIT => {
+                                if let Some(flag) = &app.state.cancel_flag {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
+                                if let Some(stop) = &app.state.telemetry_stop {
+                                    stop.store(true, Ordering::SeqCst);
+                                }
+                                set_current_process_background_priority(false);
+                                app.tray.remove_icon();
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_RESTORE_FROM_TRAY => {
+            app.restore_from_system_tray();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if let Some(flag) = &app.state.cancel_flag {
                 flag.store(true, Ordering::SeqCst);
@@ -2253,6 +2647,7 @@ unsafe extern "system" fn wnd_proc(
                 stop.store(true, Ordering::SeqCst);
             }
             set_current_process_background_priority(false);
+            app.tray.remove_icon();
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -2260,6 +2655,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(stop) = &app.state.telemetry_stop {
                 stop.store(true, Ordering::SeqCst);
             }
+            app.tray.remove_icon();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
             PostQuitMessage(0);

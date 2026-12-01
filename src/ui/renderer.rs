@@ -9,9 +9,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Layer, ID2D1LinearGradientBrush,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
@@ -33,20 +33,21 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use crate::core::{LogLevel, Profile};
 use crate::eta::format_progress_bar_label;
 use crate::i18n::{
-    action_guide_content, category_label, fmt_confirm_risk_body, fmt_profile_areas,
-    fmt_tasks_toggle, fmt_version_label, profile_desc, profile_label, profile_tooltip_lines,
-    state_label, tr, Language, LanguagePreference, Strings,
+    action_guide_content, category_label, fmt_active_tasks_badge, fmt_confirm_risk_body,
+    fmt_profile_areas, fmt_tasks_toggle, fmt_version_label, profile_desc, profile_label,
+    profile_tooltip_lines, state_label, tr, Language, LanguagePreference, Strings,
 };
 use crate::metrics::{
     HealthRuleSeverity, SystemHealthState, ThemeMode, CPU_TEMP_CRIT_C, CPU_TEMP_WARN_C,
     GPU_TEMP_CRIT_C, GPU_TEMP_WARN_C, NVME_TEMP_CRIT_C, RAM_TEMP_CRIT_C, RAM_TEMP_WARN_C,
 };
 use crate::ui::layout::{
-    ease_out_cubic, estimate_wrapped_lines, measure_flyout_card, Layout, RectF,
+    compute_profile_tooltip_layout, ease_out_cubic, estimate_wrapped_lines, measure_flyout_card,
+    Layout, RectF,
 };
 use crate::ui::state::{
     should_show_safe_close_notice, ActionFlyoutKind, AppState, HitId, PawnIoModalStatus,
-    RunVisualState, ScrollKind,
+    RunVisualState, ScrollKind, UpdateCheckUiStatus,
 };
 use crate::ui::theme::{rgba, Palette};
 use crate::APP_VERSION;
@@ -404,10 +405,65 @@ fn create_temp_gradient_brush(
     }
 }
 
+/// Contrato de visualización térmica SSD: la temperatura NVMe se muestra EXCLUSIVAMENTE
+/// en la tarjeta 5 (`SALUD DEL DISCO`, índice `4`), nunca duplicada en `DISCO` (`2`).
+pub const fn hw_tile_shows_ssd_temp(tile_idx: usize) -> bool {
+    tile_idx == 4
+}
+
+fn build_unit_refresh_icon_geometry(d2d: &ID2D1Factory) -> Option<ID2D1PathGeometry> {
+    let path = unsafe { d2d.CreatePathGeometry() }.ok()?;
+    let sink = unsafe { path.Open() }.ok()?;
+    let start = -0.35_f32;
+    let span = 4.95_f32;
+    let end_a = start + span;
+    let p0 = D2D_POINT_2F {
+        x: start.cos(),
+        y: start.sin(),
+    };
+    let p1 = D2D_POINT_2F {
+        x: end_a.cos(),
+        y: end_a.sin(),
+    };
+    let arc = D2D1_ARC_SEGMENT {
+        point: p1,
+        size: D2D_SIZE_F {
+            width: 1.0,
+            height: 1.0,
+        },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_LARGE,
+    };
+    let wing1_a = end_a - 2.35;
+    let wing2_a = end_a - 0.85;
+    let arrow_len = 0.64_f32;
+    let w1 = D2D_POINT_2F {
+        x: p1.x + wing1_a.cos() * arrow_len,
+        y: p1.y + wing1_a.sin() * arrow_len,
+    };
+    let w2 = D2D_POINT_2F {
+        x: p1.x + wing2_a.cos() * arrow_len,
+        y: p1.y + wing2_a.sin() * arrow_len,
+    };
+    unsafe {
+        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&arc);
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.BeginFigure(w1, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddLine(p1);
+        sink.AddLine(w2);
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close().ok()?;
+    }
+    Some(path)
+}
+
 pub struct D2DRenderer {
     d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
     round_stroke: ID2D1StrokeStyle,
+    refresh_icon_geo: Option<ID2D1PathGeometry>,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     popup_layer: Option<ID2D1Layer>,
@@ -433,11 +489,13 @@ impl D2DRenderer {
             dashOffset: 0.0,
         };
         let round_stroke = unsafe { d2d.CreateStrokeStyle(&stroke_props, None)? };
+        let refresh_icon_geo = build_unit_refresh_icon_geometry(&d2d);
         let fmt = TextFormats::create(&dwrite)?;
         Ok(Self {
             d2d,
             _dwrite: dwrite,
             round_stroke,
+            refresh_icon_geo,
             rt: None,
             brush: None,
             popup_layer: None,
@@ -532,6 +590,7 @@ impl D2DRenderer {
             popup_layer: self.popup_layer.as_ref(),
             temp_grad,
             round_stroke: &self.round_stroke,
+            refresh_icon_geo: self.refresh_icon_geo.as_ref(),
             fmt: &self.fmt,
             utf16_buf: &self.utf16_buf,
             pal: &state.palette,
@@ -588,6 +647,9 @@ impl D2DRenderer {
         if state.pawnio_tr.is_visible() {
             ctx.draw_pawnio_modal(state.pawnio_tr.eased(state.pawnio_modal_open));
         }
+        if state.update_tr.is_visible() {
+            ctx.draw_update_modal(state.update_tr.eased(state.update_modal_open));
+        }
         if state.confirm_tr.is_visible() {
             ctx.draw_confirm_modal(state.confirm_tr.eased(state.confirm_pending.is_some()));
         }
@@ -612,6 +674,7 @@ struct DrawCtx<'a> {
     popup_layer: Option<&'a ID2D1Layer>,
     temp_grad: Option<&'a ID2D1LinearGradientBrush>,
     round_stroke: &'a ID2D1StrokeStyle,
+    refresh_icon_geo: Option<&'a ID2D1PathGeometry>,
     fmt: &'a TextFormats,
     utf16_buf: &'a RefCell<Vec<u16>>,
     pal: &'a Palette,
@@ -899,62 +962,21 @@ impl<'a> DrawCtx<'a> {
 
     fn draw_refresh_icon(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
         self.set_color(color);
-        if let Ok(path) = unsafe { self.d2d.CreatePathGeometry() } {
-            if let Ok(sink) = unsafe { path.Open() } {
-                let start = -0.35_f32;
-                let span = 4.95_f32;
-                let end_a = start + span;
-                let p0 = D2D_POINT_2F {
-                    x: cx + start.cos() * radius,
-                    y: cy + start.sin() * radius,
-                };
-                let p1 = D2D_POINT_2F {
-                    x: cx + end_a.cos() * radius,
-                    y: cy + end_a.sin() * radius,
-                };
-                let arc = D2D1_ARC_SEGMENT {
-                    point: p1,
-                    size: D2D_SIZE_F {
-                        width: radius,
-                        height: radius,
-                    },
-                    rotationAngle: 0.0,
-                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                    arcSize: D2D1_ARC_SIZE_LARGE,
-                };
-                unsafe {
-                    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&arc);
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if sink.Close().is_ok() {
-                        self.rt.DrawGeometry(&path, self.brush, 2.0, self.round_stroke);
-                    }
-                }
-                let wing1_a = end_a - 2.35;
-                let wing2_a = end_a - 0.85;
-                let arrow_len = (radius * 0.62).max(3.6);
-                unsafe {
-                    self.rt.DrawLine(
-                        p1,
-                        D2D_POINT_2F {
-                            x: p1.x + wing1_a.cos() * arrow_len,
-                            y: p1.y + wing1_a.sin() * arrow_len,
-                        },
-                        self.brush,
-                        2.0,
-                        self.round_stroke,
-                    );
-                    self.rt.DrawLine(
-                        p1,
-                        D2D_POINT_2F {
-                            x: p1.x + wing2_a.cos() * arrow_len,
-                            y: p1.y + wing2_a.sin() * arrow_len,
-                        },
-                        self.brush,
-                        2.0,
-                        self.round_stroke,
-                    );
-                }
+        if let Some(geo) = self.refresh_icon_geo {
+            let r = radius.max(1.0);
+            let mat = Matrix3x2 {
+                M11: r,
+                M12: 0.0,
+                M21: 0.0,
+                M22: r,
+                M31: cx,
+                M32: cy,
+            };
+            unsafe {
+                self.rt.SetTransform(&mat);
+                self.rt
+                    .DrawGeometry(geo, self.brush, 2.0 / r, self.round_stroke);
+                self.rt.SetTransform(&matrix_identity());
             }
         }
     }
@@ -1201,6 +1223,23 @@ impl<'a> DrawCtx<'a> {
                 self.pal.text
             },
         );
+        if self.state.update_badge_pending {
+            // Punto sutil de acento Fluent junto al engranaje cuando hay actualización pendiente
+            self.set_color(self.pal.accent);
+            unsafe {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: l.btn_options.right() - 7.0,
+                            y: l.btn_options.y + 7.0 + o_pt * 0.8,
+                        },
+                        radiusX: 3.6,
+                        radiusY: 3.6,
+                    },
+                    self.brush,
+                );
+            }
+        }
 
         // Título del apartado "Información del sistema" con indicador Fluent 2 y regla separadora sutil
         let sh = l.sysinfo_header;
@@ -1263,6 +1302,7 @@ impl<'a> DrawCtx<'a> {
             &cpu_temp_txt,
             self.state.cpu_temp_norm_01(),
             t.cpu_temp_c.is_some(),
+            true,
             if cpu_alert { 32.0 } else { 12.0 },
         );
         if cpu_alert {
@@ -1304,6 +1344,7 @@ impl<'a> DrawCtx<'a> {
             &ram_temp_txt,
             self.state.ram_temp_norm_01(),
             t.ram_temp_avg_c.is_some(),
+            true,
             if ram_alert { 32.0 } else { 12.0 },
         );
         if ram_alert {
@@ -1315,39 +1356,13 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        // 3. Disco I/O (Actividad + Temperatura NVMe SMART real)
+        // 3. Disco I/O (Solo Actividad; la temperatura NVMe vive únicamente en Salud del disco)
         let disk_disp = self.state.disk_display_pct();
         let (disk_val, disk_frac) = match t.disk_active_pct {
             Some(_) => (format!("{:.0}%", disk_disp.round()), disk_disp / 100.0),
             None => (self.s.nd.to_string(), 0.0),
         };
-        let disk_sub = if t.disk_model_label.is_empty() {
-            self.s.hw_disk_fallback
-        } else {
-            t.disk_model_label.as_str()
-        };
-        let ssd_temp_txt = t
-            .ssd_temp_c
-            .filter(|&c| c > 0)
-            .map(|c| format!("{c} °C"))
-            .unwrap_or_else(|| self.s.nd.to_string());
-        let ssd_has_temp = t.ssd_temp_c.map(|c| c > 0).unwrap_or(false);
-        self.draw_hw_tile(
-            l.hw_tiles[2],
-            Some(HitId::HwTile(2)),
-            self.s.hw_disk,
-            &disk_val,
-            disk_sub,
-            self.s.bar_activity,
-            disk_frac,
-            self.pal.accent,
-            &ssd_temp_txt,
-            self.state.ssd_temp_norm_01(),
-            ssd_has_temp,
-            12.0,
-        );
-
-        // 4. GPU (Uso PDH real + Temperatura real NVML/ADL)
+        // 3. GPU (Uso PDH real + Temperatura real NVML/ADL)
         let gpu_disp = self.state.gpu_display_pct();
         let (gpu_val, gpu_frac) = match t.gpu_usage_pct {
             Some(_) => (format!("{:.0}%", gpu_disp.round()), gpu_disp / 100.0),
@@ -1365,8 +1380,8 @@ impl<'a> DrawCtx<'a> {
             .unwrap_or_else(|| self.s.nd.to_string());
         let gpu_alert = self.state.has_gpu_temp_alert() && l.gpu_warn_btn.w > 0.0;
         self.draw_hw_tile(
-            l.hw_tiles[3],
-            Some(HitId::HwTile(3)),
+            l.hw_tiles[2],
+            Some(HitId::HwTile(2)),
             self.s.hw_gpu,
             &gpu_val,
             &gpu_sub,
@@ -1376,6 +1391,7 @@ impl<'a> DrawCtx<'a> {
             &gpu_temp_txt,
             self.state.gpu_temp_norm_01(),
             t.gpu_temp_c.is_some(),
+            true,
             if gpu_alert { 32.0 } else { 12.0 },
         );
         if gpu_alert {
@@ -1386,6 +1402,34 @@ impl<'a> DrawCtx<'a> {
                 self.state.active_flyout == Some(ActionFlyoutKind::GpuTemp),
             );
         }
+
+        // 4. DISCO (Actividad IOCTL física, justo al lado de SALUD DEL DISCO; sin temperatura SSD duplicada)
+        let disk_sub = if t.disk_model_label.is_empty() {
+            self.s.hw_disk_fallback
+        } else {
+            t.disk_model_label.as_str()
+        };
+        let ssd_temp_txt = t
+            .ssd_temp_c
+            .filter(|&c| c > 0)
+            .map(|c| format!("{c} °C"))
+            .unwrap_or_else(|| self.s.nd.to_string());
+        let ssd_has_temp = t.ssd_temp_c.map(|c| c > 0).unwrap_or(false);
+        self.draw_hw_tile(
+            l.hw_tiles[3],
+            Some(HitId::HwTile(3)),
+            self.s.hw_disk,
+            &disk_val,
+            disk_sub,
+            self.s.bar_activity,
+            disk_frac,
+            self.pal.accent,
+            "",
+            0.0,
+            false,
+            hw_tile_shows_ssd_temp(3),
+            12.0,
+        );
 
         // 5. Salud del disco (Salud SMART + Temperatura NVMe degradada + botones aislados `↻` y `⋮`)
         let ssd_r = l.hw_tiles[4];
@@ -1721,6 +1765,7 @@ impl<'a> DrawCtx<'a> {
         temp_text: &str,
         temp_norm_01: f32,
         has_temp: bool,
+        show_temp_bar: bool,
         right_reserve: f32,
     ) {
         let ht = tile_hit.map(|id| self.state.hover_level(id)).unwrap_or(0.0);
@@ -1757,7 +1802,11 @@ impl<'a> DrawCtx<'a> {
         let bar_w = (r.w - 24.0).max(20.0);
 
         // Barra 1: Uso / Actividad en tiempo real (claramente etiquetada)
-        let lbl1_y = r.y + 61.0;
+        let (lbl1_y, bar1_y) = if show_temp_bar {
+            (r.y + 61.0, r.y + 76.0)
+        } else {
+            (r.y + 72.0, r.y + 88.0)
+        };
         self.draw_text(
             usage_label,
             RectF::new(r.x + 12.0, lbl1_y, bar_w * 0.62, 13.0),
@@ -1770,7 +1819,7 @@ impl<'a> DrawCtx<'a> {
             &self.fmt.micro_right,
             self.pal.text,
         );
-        let bar1_r = RectF::new(r.x + 12.0, r.y + 76.0, bar_w, 5.0);
+        let bar1_r = RectF::new(r.x + 12.0, bar1_y, bar_w, 5.0);
         self.fill_rr(bar1_r, 2.5, self.pal.surface_input);
 
         // Regla estricta: si < 0.5 % la barra queda completamente vacía/oscura sin pastilla residual
@@ -1786,27 +1835,29 @@ impl<'a> DrawCtx<'a> {
             }
         }
 
-        // Barra 2: Temperatura enlazada al sensor con degradado suave blanco -> amarillo -> rojo
-        let temp_lbl = if r.w >= 152.0 {
-            self.s.bar_temp
-        } else {
-            self.s.bar_temp_short
-        };
-        let lbl2_y = r.y + 85.0;
-        self.draw_text(
-            temp_lbl,
-            RectF::new(r.x + 12.0, lbl2_y, bar_w * 0.62, 13.0),
-            &self.fmt.micro_left,
-            self.pal.text_sub,
-        );
-        self.draw_text(
-            temp_text,
-            RectF::new(r.x + 12.0 + bar_w * 0.50, lbl2_y, bar_w * 0.50, 13.0),
-            &self.fmt.micro_right,
-            self.temp_text_color(temp_norm_01, has_temp),
-        );
-        let bar2_r = RectF::new(r.x + 12.0, r.y + 100.0, bar_w, 5.0);
-        self.draw_temp_gradient_bar(bar2_r, temp_norm_01, has_temp);
+        if show_temp_bar {
+            // Barra 2: Temperatura enlazada al sensor con degradado suave blanco -> amarillo -> rojo
+            let temp_lbl = if r.w >= 152.0 {
+                self.s.bar_temp
+            } else {
+                self.s.bar_temp_short
+            };
+            let lbl2_y = r.y + 85.0;
+            self.draw_text(
+                temp_lbl,
+                RectF::new(r.x + 12.0, lbl2_y, bar_w * 0.62, 13.0),
+                &self.fmt.micro_left,
+                self.pal.text_sub,
+            );
+            self.draw_text(
+                temp_text,
+                RectF::new(r.x + 12.0 + bar_w * 0.50, lbl2_y, bar_w * 0.50, 13.0),
+                &self.fmt.micro_right,
+                self.temp_text_color(temp_norm_01, has_temp),
+            );
+            let bar2_r = RectF::new(r.x + 12.0, r.y + 100.0, bar_w, 5.0);
+            self.draw_temp_gradient_bar(bar2_r, temp_norm_01, has_temp);
+        }
     }
 
     /// Tooltip Direct2D 100 % opaco al pasar el cursor sobre la pastilla de estado (ajuste multilínea sin recortes).
@@ -1884,7 +1935,8 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// [MEJORA Fase 2] Tooltip Direct2D opaco con el desglose exacto del perfil seleccionado/previsualizado.
+    /// Tooltip Direct2D opaco con el desglose exacto del perfil seleccionado/previsualizado,
+    /// siempre posicionado al lado derecho del selector/desplegable (jamás debajo ni solapado).
     fn draw_profile_tooltip(&self, anim: f32) {
         let e = ease_out_cubic(anim);
         let l = self.layout;
@@ -1892,28 +1944,14 @@ impl<'a> DrawCtx<'a> {
         let prof = self.state.tooltip_profile_preview;
         let bullets = profile_tooltip_lines(lang, prof);
 
-        let tip_w = 410.0_f32.min(l.viewport_w - 32.0);
-        let row_h = 19.0;
-        let tip_h = (44.0 + (bullets.len() as f32) * row_h + 10.0).min(l.viewport_h - 24.0);
-
-        let (mut tip_x, base_y) = if self.state.profile_dropdown_open {
-            // Al lado derecho del menú desplegable si cabe; si no, debajo del popup
-            let right_candidate = l.dropdown_popup.right() + 10.0;
-            if right_candidate + tip_w <= l.viewport_w - 16.0 {
-                (right_candidate, l.dropdown_popup.y)
-            } else {
-                (l.dropdown_popup.x, l.dropdown_popup.bottom() + 6.0)
-            }
-        } else {
-            (l.profile_dropdown.x, l.profile_dropdown.bottom() + 8.0)
-        };
-        if tip_x + tip_w > l.viewport_w - 16.0 {
-            tip_x = (l.viewport_w - tip_w - 16.0).max(16.0);
-        }
-        let max_y = (l.viewport_h - tip_h - 8.0).max(8.0);
-        let tip_y = base_y.clamp(8.0, max_y);
-        let slide = -(1.0 - e) * 4.0;
-        let tip_r = RectF::new(tip_x, tip_y + slide, tip_w, tip_h);
+        let hdr = format!(
+            "{}: {}",
+            self.s.profile_tooltip_hdr,
+            profile_label(lang, prof)
+        );
+        let tip = compute_profile_tooltip_layout(l, self.state.profile_dropdown_open, &hdr, bullets);
+        let slide_x = -(1.0 - e) * 6.0;
+        let tip_r = RectF::new(tip.rect.x + slide_x, tip.rect.y, tip.rect.w, tip.rect.h);
 
         let accent = match prof {
             Profile::Basico => self.pal.green_soft,
@@ -1924,30 +1962,29 @@ impl<'a> DrawCtx<'a> {
         self.fill_rr(tip_r, 8.0, scale_alpha(self.pal.tooltip_bg, e));
         self.stroke_rr(tip_r, 8.0, scale_alpha(accent, e), 1.2);
 
-        let hdr = format!(
-            "{}: {}",
-            self.s.profile_tooltip_hdr,
-            profile_label(lang, prof)
-        );
+        let inner_w = (tip_r.w - 24.0).max(80.0);
         self.draw_text(
             &hdr,
-            RectF::new(tip_r.x + 12.0, tip_r.y + 10.0, tip_r.w - 24.0, 22.0),
-            &self.fmt.small_bold,
+            RectF::new(tip_r.x + 12.0, tip_r.y + 10.0, inner_w, tip.hdr_h),
+            &self.fmt.body_bold_wrap,
             scale_alpha(accent, e),
         );
 
+        let mut ry = tip_r.y + 10.0 + tip.hdr_h + 6.0;
         for (i, bullet) in bullets.iter().enumerate() {
-            let line = format!("• {bullet}");
-            let ry = tip_r.y + 35.0 + (i as f32) * row_h;
-            if ry + row_h > tip_r.bottom() - 4.0 {
+            let bh = tip.bullet_heights.get(i).copied().unwrap_or(19.5);
+            if ry + 14.0 > tip_r.bottom() - 4.0 {
                 break;
             }
+            let line = format!("• {bullet}");
+            let draw_h = bh.min((tip_r.bottom() - 6.0 - ry).max(14.0));
             self.draw_text(
                 &line,
-                RectF::new(tip_r.x + 12.0, ry, tip_r.w - 24.0, row_h),
-                &self.fmt.small,
+                RectF::new(tip_r.x + 12.0, ry, inner_w, draw_h),
+                &self.fmt.small_wrap,
                 scale_alpha(self.pal.text, e),
             );
+            ry += bh;
         }
     }
 
@@ -2101,16 +2138,15 @@ impl<'a> DrawCtx<'a> {
             + ease_out_cubic(self.state.dropdown_arrow_anim) * std::f32::consts::PI;
         self.draw_rotated_chevron(ax, ay, dd_angle, self.pal.text_sub);
 
-        self.draw_button(
-            HitId::BtnOptimize,
-            l.btn_optimize,
-            self.s.btn_general_opt,
-            self.pal.card_alt,
-            self.pal.btn_hover,
-            self.pal.green,
-            self.pal.green_soft,
-            !self.state.is_running(),
-            true,
+        let badge_r = l.profile_tasks_badge;
+        let badge_txt = fmt_active_tasks_badge(lang, self.state.selected_task_count(), 10);
+        self.fill_rr(badge_r, 15.0, self.pal.surface_input);
+        self.stroke_rr(badge_r, 15.0, self.pal.border, 1.0);
+        self.draw_text(
+            &badge_txt,
+            badge_r.inset(8.0, 0.0),
+            &self.fmt.small_center,
+            self.pal.text_sub,
         );
 
         self.draw_text(
@@ -2317,13 +2353,14 @@ impl<'a> DrawCtx<'a> {
                             LogLevel::Section => self.pal.accent,
                             LogLevel::Info => self.pal.text,
                         };
-                        let rendered = entry.format_line(lang);
-                        self.draw_text(
-                            &rendered,
-                            RectF::new(clip_r.x, y, (clip_r.w - 16.0).max(10.0), line_h),
-                            &self.fmt.mono,
-                            scale_alpha(col, content_alpha),
-                        );
+                        entry.with_formatted_line(lang, |rendered| {
+                            self.draw_text(
+                                rendered,
+                                RectF::new(clip_r.x, y, (clip_r.w - 16.0).max(10.0), line_h),
+                                &self.fmt.mono,
+                                scale_alpha(col, content_alpha),
+                            );
+                        });
                     }
                 }
                 unsafe {
@@ -2962,10 +2999,16 @@ impl<'a> DrawCtx<'a> {
             self.state.settings.notify_on_complete,
             self.s.opt_notify_done,
         );
+        self.draw_checkbox(
+            HitId::OptAutoCheckUpdates,
+            l.opt_chk_auto_updates,
+            self.state.settings.auto_check_updates,
+            self.s.opt_auto_check_updates,
+        );
 
         self.draw_text(
             self.s.options_logs_hdr,
-            RectF::new(mx, l.opt_btn_open_logs.y - 22.0, mw, 20.0),
+            RectF::new(mx, l.opt_btn_open_logs.y - 20.0, mw, 18.0),
             &self.fmt.small_bold,
             self.pal.accent,
         );
@@ -3016,6 +3059,61 @@ impl<'a> DrawCtx<'a> {
             self.pal.text,
             true,
             false,
+        );
+
+        let (upd_lbl, upd_bg, upd_bd, upd_fg, upd_enabled, upd_bold) =
+            match &self.state.update_check_status {
+                UpdateCheckUiStatus::Idle => (
+                    self.s.opt_check_updates.to_string(),
+                    self.pal.btn_fill,
+                    self.pal.border,
+                    self.pal.text,
+                    true,
+                    false,
+                ),
+                UpdateCheckUiStatus::Checking => (
+                    self.s.opt_checking_updates.to_string(),
+                    self.pal.accent_pill_bg,
+                    self.pal.accent,
+                    self.pal.accent,
+                    false,
+                    true,
+                ),
+                UpdateCheckUiStatus::UpToDate => (
+                    format!("✓ {}", self.s.opt_updates_up_to_date),
+                    self.pal.green_pill_bg,
+                    self.pal.green,
+                    self.pal.green_soft,
+                    true,
+                    true,
+                ),
+                UpdateCheckUiStatus::Available(ver) => (
+                    format!("{} · v{ver}", self.s.update_modal_title),
+                    self.pal.accent_pill_bg,
+                    self.pal.accent,
+                    self.pal.accent,
+                    true,
+                    true,
+                ),
+                UpdateCheckUiStatus::Failed => (
+                    self.s.opt_updates_failed.to_string(),
+                    self.pal.amber_pill_bg,
+                    self.pal.amber,
+                    self.pal.amber_soft,
+                    true,
+                    false,
+                ),
+            };
+        self.draw_button(
+            HitId::OptCheckUpdates,
+            l.opt_btn_check_updates,
+            &upd_lbl,
+            upd_bg,
+            self.pal.btn_hover,
+            upd_bd,
+            upd_fg,
+            upd_enabled,
+            upd_bold,
         );
 
         if l.opt_btn_install_pawnio.w > 0.0 {
@@ -3091,7 +3189,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.1.4.json` localizado) con Fluent 2 Motion.
+    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.2.json` localizado) con Fluent 2 Motion.
     fn draw_changelog_modal(&self, e: f32) {
         let e = e.clamp(0.0, 1.0);
         let l = self.layout;
@@ -3457,5 +3555,190 @@ impl<'a> DrawCtx<'a> {
         unsafe {
             self.rt.SetTransform(&matrix_identity());
         }
+    }
+
+    /// Modal 100 % opaco "Actualización disponible" (GitHub Releases) con Fluent 2 Motion y scroll propio.
+    fn draw_update_modal(&self, e: f32) {
+        let e = e.clamp(0.0, 1.0);
+        let l = self.layout;
+        let mut scrim = self.pal.scrim;
+        scrim.a *= e;
+        self.fill_rr(
+            RectF::new(0.0, 0.0, l.viewport_w, l.viewport_h),
+            0.0,
+            scrim,
+        );
+
+        let um = l.update_modal;
+        let scale = 0.950 + 0.050 * e;
+        let slide_y = (1.0 - e) * 14.0;
+        let mat = matrix_scale_translate_around(
+            scale,
+            um.x + um.w * 0.5,
+            um.y + um.h * 0.5,
+            0.0,
+            slide_y,
+        );
+        let layer_alpha = (e * 1.18).clamp(0.0, 1.0);
+        unsafe {
+            self.rt.SetTransform(&mat);
+        }
+        let layered = self.push_popup_opacity_layer(um, layer_alpha);
+
+        self.fill_rr(um, 12.0, self.pal.card);
+        self.stroke_rr(um, 12.0, self.pal.accent, 1.3);
+
+        let mx = um.x + 22.0;
+        let mw = um.w - 44.0;
+        self.draw_text(
+            self.s.update_modal_title,
+            RectF::new(mx, um.y + 16.0, mw - 42.0, 26.0),
+            &self.fmt.section,
+            self.pal.text,
+        );
+        self.draw_button(
+            HitId::UpdateClose,
+            l.update_close,
+            "×",
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border,
+            self.pal.text,
+            true,
+            true,
+        );
+
+        // Insignia de versión v1.3.2 -> vX.Y.Z + título de la release
+        let remote_ver = self
+            .state
+            .update_available
+            .as_ref()
+            .map(|u| u.version.as_str())
+            .unwrap_or("?");
+        let badge_txt = format!("v{APP_VERSION} → v{remote_ver}");
+        let badge_w = ((badge_txt.chars().count() as f32) * 7.6 + 22.0).clamp(132.0, 220.0);
+        let badge_r = RectF::new(mx, um.y + 48.0, badge_w, 26.0);
+        self.fill_rr(badge_r, 13.0, self.pal.green_pill_bg);
+        self.stroke_rr(badge_r, 13.0, self.pal.green, 1.0);
+        self.draw_text(&badge_txt, badge_r, &self.fmt.small_center, self.pal.green_soft);
+
+        if let Some(rel) = &self.state.update_available {
+            let name_x = badge_r.right() + 10.0;
+            let name_w = (um.right() - 22.0 - name_x).max(40.0);
+            self.draw_text(
+                &rel.name,
+                RectF::new(name_x, um.y + 51.0, name_w, 22.0),
+                &self.fmt.small_bold,
+                self.pal.text_sub,
+            );
+        }
+
+        self.draw_text(
+            self.s.update_modal_notes_hdr,
+            RectF::new(mx, um.y + 84.0, mw, 20.0),
+            &self.fmt.small_bold,
+            self.pal.accent,
+        );
+
+        // Panel scrolleable con las notas de la release
+        let vp = l.update_notes_viewport;
+        self.fill_rr(vp, 8.0, self.pal.surface_input);
+        self.stroke_rr(vp, 8.0, self.pal.border, 1.0);
+
+        let notes_txt = self
+            .state
+            .update_available
+            .as_ref()
+            .map(|u| u.notes.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.s.update_modal_no_notes);
+        let text_w = if l.update_scrollbar_thumb.h > 0.0 {
+            (vp.w - 30.0).max(80.0)
+        } else {
+            (vp.w - 22.0).max(80.0)
+        };
+        let clip_r = vp.inset(2.0, 2.0);
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&clip_r.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        self.draw_text(
+            notes_txt,
+            RectF::new(
+                vp.x + 11.0,
+                vp.y + 10.0 - self.state.update_scroll_y,
+                text_w,
+                l.update_content_h.max(vp.h),
+            ),
+            &self.fmt.small_wrap,
+            self.pal.text,
+        );
+        unsafe { self.rt.PopAxisAlignedClip() };
+
+        if l.update_scrollbar_thumb.h > 0.0 {
+            self.draw_scrollbar(
+                l.update_scrollbar_track,
+                l.update_scrollbar_thumb,
+                HitId::UpdateScrollThumb,
+                HitId::UpdateScrollTrack,
+                ScrollKind::UpdateNotes,
+            );
+        }
+
+        // Botón discreto "Omitir esta versión" (izquierda) + "Más tarde" + "Descargar en GitHub" (derecha)
+        let skip_ht = self.state.hover_level(HitId::UpdateSkip);
+        let skip_bg = lerp_color(rgba(0, 0, 0, 0.0), self.pal.btn_hover, skip_ht);
+        let skip_fg = lerp_color(self.pal.text_muted, self.pal.text, skip_ht);
+        if skip_ht > 0.01 {
+            self.fill_rr(l.update_btn_skip, 6.0, skip_bg);
+        }
+        self.draw_text(
+            self.s.update_modal_skip,
+            l.update_btn_skip.inset(6.0, 0.0),
+            &self.fmt.small,
+            skip_fg,
+        );
+
+        self.draw_button(
+            HitId::UpdateLater,
+            l.update_btn_later,
+            self.s.update_modal_later,
+            self.pal.btn_fill,
+            self.pal.btn_hover,
+            self.pal.border_strong,
+            self.pal.text,
+            true,
+            false,
+        );
+        self.draw_button(
+            HitId::UpdateDownload,
+            l.update_btn_download,
+            self.s.update_modal_download,
+            self.pal.green,
+            self.pal.green_hover,
+            self.pal.green,
+            self.pal.white,
+            true,
+            true,
+        );
+
+        self.pop_popup_opacity_layer(layered);
+        unsafe {
+            self.rt.SetTransform(&matrix_identity());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssd_temperature_is_shown_exclusively_on_disk_health_tile() {
+        assert!(!hw_tile_shows_ssd_temp(0));
+        assert!(!hw_tile_shows_ssd_temp(1));
+        assert!(!hw_tile_shows_ssd_temp(2), "GPU tile does not use SSD temperature slot");
+        assert!(!hw_tile_shows_ssd_temp(3), "DISCO tile (next to SALUD DEL DISCO) must not duplicate SSD temperature");
+        assert!(hw_tile_shows_ssd_temp(4), "SALUD DEL DISCO tile must display SSD temperature");
     }
 }

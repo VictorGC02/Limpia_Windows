@@ -89,7 +89,8 @@ pub fn detect_os_language() -> Language {
     resolve_language_from_os(locale_str.as_deref(), ui_lang_id)
 }
 
-/// Etapas estructuradas de mantenimiento y optimización para traducción y re-traducción en caliente.
+/// Etapas estructuradas de mantenimiento seguro (v1.3.0: 10 tareas T01..T10 + RPT)
+/// para traducción y re-traducción instantánea en caliente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageId {
     T01,
@@ -102,13 +103,7 @@ pub enum StageId {
     T08,
     T09,
     T10,
-    T11,
-    T12,
     Rpt,
-    Opt01,
-    Opt02,
-    Opt03,
-    Opt04,
 }
 
 impl StageId {
@@ -124,13 +119,7 @@ impl StageId {
             StageId::T08 => "T08",
             StageId::T09 => "T09",
             StageId::T10 => "T10",
-            StageId::T11 => "T11",
-            StageId::T12 => "T12",
             StageId::Rpt => "RPT",
-            StageId::Opt01 => "OPT01",
-            StageId::Opt02 => "OPT02",
-            StageId::Opt03 => "OPT03",
-            StageId::Opt04 => "OPT04",
         }
     }
 
@@ -138,39 +127,27 @@ impl StageId {
         match (lang, self) {
             (Language::Es, StageId::T01) => "Temporales de usuario",
             (Language::Es, StageId::T02) => "Cachés ligeras de usuario",
-            (Language::Es, StageId::T03) => "Temporales y cachés de Windows",
+            (Language::Es, StageId::T03) => "Temporales de sistema y WER",
             (Language::Es, StageId::T04) => "Papelera y caché DNS",
-            (Language::Es, StageId::T05) => "Caché de Windows Update",
-            (Language::Es, StageId::T06) => "TRIM SSD y salud SMART",
-            (Language::Es, StageId::T07) => "Respaldo preventivo del Registro",
-            (Language::Es, StageId::T08) => "Discos NTFS, volcados y Firewall",
-            (Language::Es, StageId::T09) => "Imagen de Windows (DISM)",
-            (Language::Es, StageId::T10) => "Limpieza de componentes WinSxS",
-            (Language::Es, StageId::T11) => "Archivos de sistema (SFC) y WMI",
-            (Language::Es, StageId::T12) => "Escáner de archivos personales",
+            (Language::Es, StageId::T05) => "TRIM SSD y salud SMART",
+            (Language::Es, StageId::T06) => "Respaldo preventivo del Registro",
+            (Language::Es, StageId::T07) => "Discos NTFS, volcados y Firewall",
+            (Language::Es, StageId::T08) => "Verificación de imagen (DISM)",
+            (Language::Es, StageId::T09) => "Verificación SFC y WMI",
+            (Language::Es, StageId::T10) => "Escáner de archivos personales",
             (Language::Es, StageId::Rpt) => "Generando informe",
-            (Language::Es, StageId::Opt01) => "Miniaturas e iconos",
-            (Language::Es, StageId::Opt02) => "Cachés generales",
-            (Language::Es, StageId::Opt03) => "DNS e iconos",
-            (Language::Es, StageId::Opt04) => "Ajustes seguros",
 
             (Language::En, StageId::T01) => "User temporary files",
             (Language::En, StageId::T02) => "Light user caches",
-            (Language::En, StageId::T03) => "System temp & Windows caches",
+            (Language::En, StageId::T03) => "System temp & WER reports",
             (Language::En, StageId::T04) => "Recycle Bin & DNS cache",
-            (Language::En, StageId::T05) => "Windows Update cache",
-            (Language::En, StageId::T06) => "SSD TRIM & SMART health",
-            (Language::En, StageId::T07) => "Preventive Registry backup",
-            (Language::En, StageId::T08) => "NTFS drives, minidumps & Firewall",
-            (Language::En, StageId::T09) => "Windows image (DISM)",
-            (Language::En, StageId::T10) => "WinSxS component cleanup",
-            (Language::En, StageId::T11) => "System files (SFC) & WMI",
-            (Language::En, StageId::T12) => "Personal file integrity scan",
+            (Language::En, StageId::T05) => "SSD TRIM & SMART health",
+            (Language::En, StageId::T06) => "Preventive Registry backup",
+            (Language::En, StageId::T07) => "NTFS drives, minidumps & Firewall",
+            (Language::En, StageId::T08) => "Windows image check (DISM)",
+            (Language::En, StageId::T09) => "System files (SFC) & WMI check",
+            (Language::En, StageId::T10) => "Personal file integrity scan",
             (Language::En, StageId::Rpt) => "Generating report",
-            (Language::En, StageId::Opt01) => "Thumbnails & icons",
-            (Language::En, StageId::Opt02) => "General caches",
-            (Language::En, StageId::Opt03) => "DNS & icons",
-            (Language::En, StageId::Opt04) => "Safe tweaks",
         }
     }
 
@@ -179,14 +156,9 @@ impl StageId {
         if self == StageId::Rpt || total_steps == 0 || step_idx == 0 {
             return title.to_string();
         }
-        let is_opt = matches!(
-            self,
-            StageId::Opt01 | StageId::Opt02 | StageId::Opt03 | StageId::Opt04
-        );
-        match (lang, is_opt) {
-            (Language::Es, false) => format!("Paso {step_idx}/{total_steps} · {title}"),
-            (Language::En, false) => format!("Step {step_idx}/{total_steps} · {title}"),
-            (_, true) => format!("Opt. {step_idx}/{total_steps} · {title}"),
+        match lang {
+            Language::Es => format!("Paso {step_idx}/{total_steps} · {title}"),
+            Language::En => format!("Step {step_idx}/{total_steps} · {title}"),
         }
     }
 
@@ -194,39 +166,27 @@ impl StageId {
         match (lang, self) {
             (Language::Es, StageId::T01) => "Limpiando archivos temporales del usuario...",
             (Language::Es, StageId::T02) => "Limpiando cachés ligeras inocuas del usuario...",
-            (Language::Es, StageId::T03) => "Limpiando temporales de sistema y cachés de Windows...",
+            (Language::Es, StageId::T03) => "Limpiando temporales de sistema y reportes WER...",
             (Language::Es, StageId::T04) => "Vaciando Papelera de reciclaje y caché DNS...",
-            (Language::Es, StageId::T05) => "Renovando caché de Windows Update...",
-            (Language::Es, StageId::T06) => "Leyendo salud SMART NVMe y ejecutando TRIM...",
-            (Language::Es, StageId::T07) => "Creando copia de seguridad preventiva del Registro...",
-            (Language::Es, StageId::T08) => "Comprobando volúmenes NTFS, volcados y Firewall...",
-            (Language::Es, StageId::T09) => "Verificando y reparando imagen de Windows (DISM)...",
-            (Language::Es, StageId::T10) => "Limpiando componentes obsoletos WinSxS...",
-            (Language::Es, StageId::T11) => "Analizando archivos del sistema (SFC), WMI y red...",
-            (Language::Es, StageId::T12) => "Analizando integridad de archivos personales...",
+            (Language::Es, StageId::T05) => "Leyendo salud SMART NVMe y ejecutando TRIM...",
+            (Language::Es, StageId::T06) => "Creando copia de seguridad preventiva del Registro...",
+            (Language::Es, StageId::T07) => "Comprobando volúmenes NTFS, volcados y Firewall...",
+            (Language::Es, StageId::T08) => "Verificando salud de la imagen de Windows (solo lectura)...",
+            (Language::Es, StageId::T09) => "Verificando archivos protegidos (SFC) y repositorio WMI...",
+            (Language::Es, StageId::T10) => "Analizando integridad de archivos personales...",
             (Language::Es, StageId::Rpt) => "Guardando informe en ./logs y actualizando métricas...",
-            (Language::Es, StageId::Opt01) => "Revisando caché de miniaturas e iconos...",
-            (Language::Es, StageId::Opt02) => "Limpiando cachés generales seguras...",
-            (Language::Es, StageId::Opt03) => "Vaciando caché DNS y refrescando iconos...",
-            (Language::Es, StageId::Opt04) => "Aplicando ajustes seguros y guardando informe...",
 
             (Language::En, StageId::T01) => "Cleaning user temporary files...",
             (Language::En, StageId::T02) => "Cleaning safe lightweight user caches...",
-            (Language::En, StageId::T03) => "Cleaning system temp files and safe Windows caches...",
+            (Language::En, StageId::T03) => "Cleaning system temp files and WER reports...",
             (Language::En, StageId::T04) => "Emptying Recycle Bin and flushing DNS cache...",
-            (Language::En, StageId::T05) => "Refreshing Windows Update cache...",
-            (Language::En, StageId::T06) => "Reading NVMe SMART health and running SSD TRIM...",
-            (Language::En, StageId::T07) => "Creating preventive Registry backup...",
-            (Language::En, StageId::T08) => "Checking NTFS volumes, crash minidumps, and Firewall...",
-            (Language::En, StageId::T09) => "Verifying and repairing Windows image (DISM)...",
-            (Language::En, StageId::T10) => "Cleaning obsolete WinSxS components...",
-            (Language::En, StageId::T11) => "Scanning protected system files (SFC), WMI, and Winsock...",
-            (Language::En, StageId::T12) => "Scanning personal file integrity...",
+            (Language::En, StageId::T05) => "Reading NVMe SMART health and running SSD TRIM...",
+            (Language::En, StageId::T06) => "Creating preventive Registry backup...",
+            (Language::En, StageId::T07) => "Checking NTFS volumes, crash minidumps, and Firewall...",
+            (Language::En, StageId::T08) => "Checking Windows image health (read-only)...",
+            (Language::En, StageId::T09) => "Verifying protected system files (SFC) and WMI...",
+            (Language::En, StageId::T10) => "Scanning personal file integrity...",
             (Language::En, StageId::Rpt) => "Saving report to ./logs and updating metrics...",
-            (Language::En, StageId::Opt01) => "Checking thumbnail and icon cache...",
-            (Language::En, StageId::Opt02) => "Cleaning safe general caches...",
-            (Language::En, StageId::Opt03) => "Flushing DNS cache and refreshing shell icons...",
-            (Language::En, StageId::Opt04) => "Applying safe tweaks and saving report...",
         }
     }
 
@@ -255,10 +215,6 @@ pub enum LogMessage {
         profile_label: String,
         simulation: bool,
     },
-    GeneralOptStart {
-        version: &'static str,
-        simulation: bool,
-    },
     Cancelled {
         elapsed: String,
     },
@@ -268,6 +224,10 @@ pub enum LogMessage {
         elapsed: String,
     },
     AdminRequiredSkipped,
+    WindowsUpdateGuardSkipped {
+        task: &'static str,
+        reason: String,
+    },
     BackgroundModeOn,
     BackgroundModeOff,
     SmartLine {
@@ -294,40 +254,48 @@ pub enum LogMessage {
     T01Sim {
         files: usize,
         mb: f64,
-        skipped: usize,
+        recent: usize,
+        protected: usize,
     },
     T01Ok {
         files: usize,
         dirs: usize,
         mb: f64,
-        skipped: usize,
+        locked: usize,
+        recent: usize,
+        protected: usize,
     },
 
     // T02: Cachés ligeras de usuario
     T02Sim {
         files: usize,
         mb: f64,
-        skipped: usize,
+        recent: usize,
+        protected: usize,
     },
     T02Ok {
         files: usize,
         dirs: usize,
         mb: f64,
-        skipped: usize,
         locked: usize,
+        recent: usize,
+        protected: usize,
     },
 
-    // T03: Temporales de sistema y cachés seguras Windows
+    // T03: Temporales de sistema (%WINDIR%\Temp) y reportes WER
     T03Sim {
         files: usize,
         mb: f64,
-        skipped: usize,
+        recent: usize,
+        protected: usize,
     },
     T03Ok {
         files: usize,
         dirs: usize,
         mb: f64,
-        skipped: usize,
+        locked: usize,
+        recent: usize,
+        protected: usize,
     },
 
     // T04: Papelera de reciclaje y caché DNS
@@ -347,126 +315,87 @@ pub enum LogMessage {
         err: String,
     },
 
-    // T05: Caché Windows Update
-    T05Sim {
-        mb: f64,
-    },
-    T05Ok {
-        mb: f64,
-        tag: String,
-    },
-    T05Locked,
-
-    // T06: TRIM SSD y SMART NVMe
-    T06TrimSim {
+    // T05: TRIM SSD y SMART NVMe
+    T05TrimSim {
         letter: char,
     },
-    T06TrimOk {
+    T05TrimOk {
         letter: char,
     },
-    T06TrimSkipped {
+    T05TrimSkipped {
         letter: char,
         code: i32,
     },
-    T06TrimWarn {
+    T05TrimWarn {
         letter: char,
         err: String,
     },
 
-    // T07: Respaldo preventivo Registro
-    T07Sim,
-    T07Ok,
-    T07AlreadyUpToDate,
-    T07WarnCode {
+    // T06: Respaldo preventivo Registro
+    T06Sim,
+    T06Ok,
+    T06AlreadyUpToDate,
+    T06WarnCode {
         code: i32,
     },
-    T07WarnErr {
+    T06WarnErr {
         err: String,
     },
 
-    // T08: Discos NTFS, Minidumps y Firewall
-    T08DriveResult {
+    // T07: Discos NTFS, Minidumps y Firewall
+    T07DriveResult {
         letter: char,
         output: String,
     },
-    T08DriveErr {
+    T07DriveErr {
         letter: char,
         err: String,
     },
-    T08Minidumps {
+    T07Minidumps {
         total: i32,
         recent_7d: i32,
     },
-    T08FirewallSim,
-    T08FirewallOk,
-    T08FirewallWarn,
+    T07FirewallSim,
+    T07FirewallOk,
+    T07FirewallWarn,
 
-    // T09: DISM /RestoreHealth
-    T09Sim,
-    T09Ok,
-    T09ErrCode {
+    // T08: Verificación de salud de imagen Windows (DISM /CheckHealth + /ScanHealth solo lectura)
+    T08DismSim,
+    T08DismOk,
+    T08DismRepairableWarn {
         code: i32,
     },
-    T09ErrExec {
+    T08DismErrExec {
         err: String,
     },
 
-    // T10: WinSxS /StartComponentCleanup
-    T10Sim,
-    T10Ok,
-    T10ErrCode {
+    // T09: Verificación SFC (/verifyonly) y repositorio WMI (/verifyrepository)
+    T09SfcSim,
+    T09SfcOk,
+    T09SfcWarnCode {
         code: i32,
     },
-    T10ErrExec {
+    T09SfcErrExec {
         err: String,
     },
-
-    // T11: SFC /scannow, WMI y Winsock
-    T11SfcSim,
-    T11SfcOk,
-    T11SfcWarnCode {
-        code: i32,
-    },
-    T11SfcErrExec {
-        err: String,
-    },
-    T11WmiStatus {
+    T09WmiStatus {
         output: String,
     },
-    T11WmiCountersOk,
-    T11WmiWarnErr {
+    T09WmiSalvaged,
+    T09WmiWarnErr {
         err: String,
     },
-    T11WinsockSim,
-    T11WinsockOk,
 
-    // T12: Escáner paralelo de integridad
-    T12CorruptFile {
+    // T10: Escáner paralelo de integridad de archivos personales v2
+    T10CorruptFile {
         path: String,
         reason: CorruptReason,
     },
-    T12Summary {
+    T10Summary {
         corrupt: i32,
         scanned: usize,
     },
 
-    // Optimización general
-    Opt01Summary {
-        simulation: bool,
-        files: usize,
-        mb: f64,
-        locked: usize,
-    },
-    Opt02Summary {
-        simulation: bool,
-        files: usize,
-        mb: f64,
-        skipped: usize,
-    },
-    Opt03Sim,
-    Opt03Ok,
-    Opt04Sim,
-    Opt04Ok,
     // Instalación opcional de PawnIO (sensores térmicos CPU/RAM)
     PawnIoInstalledHotReloaded,
     PawnIoInstallNeedsReboot,
@@ -504,18 +433,6 @@ impl LogMessage {
                 } else {
                     let sim = if *simulation { " (modo simulado)" } else { "" };
                     format!("Iniciando Limpia Windows {version} | Perfil: {profile_label}{sim}")
-                }
-            }
-            LogMessage::GeneralOptStart {
-                version,
-                simulation,
-            } => {
-                if en {
-                    let sim = if *simulation { " (simulation mode)" } else { "" };
-                    format!("Starting Safe General Optimization ({version}){sim}")
-                } else {
-                    let sim = if *simulation { " (modo simulado)" } else { "" };
-                    format!("Iniciando Optimización General Segura ({version}){sim}")
                 }
             }
             LogMessage::Cancelled { elapsed } => {
@@ -557,6 +474,13 @@ impl LogMessage {
                     "Omitido: requiere permisos de Administrador.".to_string()
                 }
             }
+            LogMessage::WindowsUpdateGuardSkipped { task, reason } => {
+                if en {
+                    format!("{task} safely skipped to protect Windows Update ({reason}).")
+                } else {
+                    format!("{task} omitido por seguridad para no interferir con Windows Update ({reason}).")
+                }
+            }
             LogMessage::BackgroundModeOn => tr(lang).status_background_on.to_string(),
             LogMessage::BackgroundModeOff => tr(lang).status_background_off.to_string(),
             LogMessage::SmartLine { summary } => format!("SMART: {summary}"),
@@ -587,14 +511,19 @@ impl LogMessage {
                     format!("[DETALLE] Raíces de temporales de usuario en lista blanca: {count}")
                 }
             }
-            LogMessage::T01Sim { files, mb, skipped } => {
+            LogMessage::T01Sim {
+                files,
+                mb,
+                recent,
+                protected,
+            } => {
                 if en {
                     format!(
-                        "(simulation mode) Eligible user temp files (>12h, GPU shaders & symlinks protected): {files} files ({mb:.2} MB); {skipped} protected/recent."
+                        "(simulation mode) User temp (>12h): {files} files ({mb:.2} MB); {recent} recent, {protected} protected."
                     )
                 } else {
                     format!(
-                        "(modo simulado) Temporales de usuario elegibles (>12h, shaders GPU y enlaces protegidos): {files} archivos ({mb:.2} MB); {skipped} protegidos/recientes."
+                        "(modo simulado) Temporales usuario (>12h): {files} archivos ({mb:.2} MB); {recent} recientes, {protected} protegidos."
                     )
                 }
             }
@@ -602,26 +531,33 @@ impl LogMessage {
                 files,
                 dirs,
                 mb,
-                skipped,
+                locked,
+                recent,
+                protected,
             } => {
                 if en {
                     format!(
-                        "User temporary files cleaned: {files} files and {dirs} empty folders removed ({mb:.2} MB freed; {skipped} protected/recent)."
+                        "User temp cleaned: {files} files and {dirs} empty folders removed ({mb:.2} MB freed; {locked} in-use, {recent} recent, {protected} protected)."
                     )
                 } else {
                     format!(
-                        "Temporales de usuario limpiados: {files} archivos y {dirs} carpetas vacías eliminados ({mb:.2} MB liberados; {skipped} protegidos/recientes)."
+                        "Temporales de usuario limpiados: {files} archivos y {dirs} carpetas vacías eliminados ({mb:.2} MB liberados; {locked} en uso, {recent} recientes, {protected} protegidos)."
                     )
                 }
             }
-            LogMessage::T02Sim { files, mb, skipped } => {
+            LogMessage::T02Sim {
+                files,
+                mb,
+                recent,
+                protected,
+            } => {
                 if en {
                     format!(
-                        "(simulation mode) Lightweight user caches (thumbnails, INetCache, UWP TempState): {files} files ({mb:.2} MB); {skipped} protected/recent."
+                        "(simulation mode) Light user caches (thumbs, INetCache, UWP TempState): {files} files ({mb:.2} MB); {recent} recent, {protected} protected."
                     )
                 } else {
                     format!(
-                        "(modo simulado) Cachés ligeras de usuario (miniaturas, INetCache, TempState UWP): {files} archivos ({mb:.2} MB); {skipped} protegidos/recientes."
+                        "(modo simulado) Cachés ligeras de usuario (miniaturas, INetCache, TempState UWP): {files} archivos ({mb:.2} MB); {recent} recientes, {protected} protegidos."
                     )
                 }
             }
@@ -629,27 +565,33 @@ impl LogMessage {
                 files,
                 dirs,
                 mb,
-                skipped,
                 locked,
+                recent,
+                protected,
             } => {
                 if en {
                     format!(
-                        "Light user caches cleaned: {files} files and {dirs} empty folders ({mb:.2} MB freed; {locked} in-use, {skipped} protected/recent)."
+                        "Light user caches cleaned: {files} files and {dirs} empty folders ({mb:.2} MB freed; {locked} in-use, {recent} recent, {protected} protected)."
                     )
                 } else {
                     format!(
-                        "Cachés ligeras de usuario limpiadas: {files} archivos y {dirs} carpetas vacías ({mb:.2} MB liberados; {locked} en uso, {skipped} protegidos/recientes)."
+                        "Cachés ligeras de usuario limpiadas: {files} archivos y {dirs} carpetas vacías ({mb:.2} MB liberados; {locked} en uso, {recent} recientes, {protected} protegidos)."
                     )
                 }
             }
-            LogMessage::T03Sim { files, mb, skipped } => {
+            LogMessage::T03Sim {
+                files,
+                mb,
+                recent,
+                protected,
+            } => {
                 if en {
                     format!(
-                        "(simulation mode) System temp & safe Windows caches (WER, Delivery Optimization): {files} files ({mb:.2} MB); {skipped} protected/recent."
+                        "(simulation mode) System temp & WER reports: {files} files ({mb:.2} MB); {recent} recent, {protected} protected."
                     )
                 } else {
                     format!(
-                        "(modo simulado) Temporales de sistema y cachés Windows (WER, Optimización de entrega): {files} archivos ({mb:.2} MB); {skipped} protegidos/recientes."
+                        "(modo simulado) Temporales de sistema y reportes WER: {files} archivos ({mb:.2} MB); {recent} recientes, {protected} protegidos."
                     )
                 }
             }
@@ -657,15 +599,17 @@ impl LogMessage {
                 files,
                 dirs,
                 mb,
-                skipped,
+                locked,
+                recent,
+                protected,
             } => {
                 if en {
                     format!(
-                        "System temp & Windows caches cleaned: {files} files and {dirs} empty folders ({mb:.2} MB freed; {skipped} protected/recent)."
+                        "System temp & WER reports cleaned: {files} files and {dirs} empty folders ({mb:.2} MB freed; {locked} in-use, {recent} recent, {protected} protected)."
                     )
                 } else {
                     format!(
-                        "Temporales de sistema y cachés Windows limpiados: {files} archivos y {dirs} carpetas vacías ({mb:.2} MB liberados; {skipped} protegidos/recientes)."
+                        "Temporales de sistema y WER limpiados: {files} archivos y {dirs} carpetas vacías ({mb:.2} MB liberados; {locked} en uso, {recent} recientes, {protected} protegidos)."
                     )
                 }
             }
@@ -712,105 +656,84 @@ impl LogMessage {
                     format!("Aviso al vaciar caché DNS: {err}")
                 }
             }
-            LogMessage::T05Sim { mb } => {
-                if en {
-                    format!("(simulation mode) Current Windows Update cache size: {mb:.1} MB.")
-                } else {
-                    format!("(modo simulado) Caché de Windows Update actual: {mb:.1} MB.")
-                }
-            }
-            LogMessage::T05Ok { mb, tag } => {
-                if en {
-                    format!("Windows Update cache refreshed ({mb:.1} MB -> .bak_{tag}).")
-                } else {
-                    format!("Caché de Windows Update renovada ({mb:.1} MB -> .bak_{tag}).")
-                }
-            }
-            LogMessage::T05Locked => {
-                if en {
-                    "Could not rename SoftwareDistribution (in use); services restored.".to_string()
-                } else {
-                    "No se pudo renombrar SoftwareDistribution (en uso); servicios restaurados.".to_string()
-                }
-            }
-            LogMessage::T06TrimSim { letter } => {
+            LogMessage::T05TrimSim { letter } => {
                 if en {
                     format!("(simulation mode) Would run TRIM on drive {letter}:.")
                 } else {
                     format!("(modo simulado) Se ejecutaría TRIM en unidad {letter}:.")
                 }
             }
-            LogMessage::T06TrimOk { letter } => {
+            LogMessage::T05TrimOk { letter } => {
                 if en {
                     format!("TRIM completed on drive {letter}:.")
                 } else {
                     format!("TRIM completado en unidad {letter}:.")
                 }
             }
-            LogMessage::T06TrimSkipped { letter, code } => {
+            LogMessage::T05TrimSkipped { letter, code } => {
                 if en {
                     format!("TRIM skipped or deferred on {letter}: (code {code}).")
                 } else {
                     format!("TRIM omitido o pospuesto en {letter}: (código {code}).")
                 }
             }
-            LogMessage::T06TrimWarn { letter, err } => {
+            LogMessage::T05TrimWarn { letter, err } => {
                 if en {
                     format!("TRIM warning on {letter}:: {err}")
                 } else {
                     format!("Aviso TRIM en {letter}:: {err}")
                 }
             }
-            LogMessage::T07Sim => {
+            LogMessage::T06Sim => {
                 if en {
                     "(simulation mode) Would export FirewallPolicy to ./logs/Backup_Reg_*.reg.".to_string()
                 } else {
                     "(modo simulado) Se exportaría FirewallPolicy a ./logs/Backup_Reg_*.reg.".to_string()
                 }
             }
-            LogMessage::T07Ok => {
+            LogMessage::T06Ok => {
                 if en {
                     "Preventive Registry backup verified.".to_string()
                 } else {
                     "Copia de seguridad preventiva del Registro verificada.".to_string()
                 }
             }
-            LogMessage::T07AlreadyUpToDate => {
+            LogMessage::T06AlreadyUpToDate => {
                 if en {
                     "Registry backup already up to date (no changes since last backup).".to_string()
                 } else {
                     "Respaldo del Registro ya actualizado (sin cambios respecto al último backup).".to_string()
                 }
             }
-            LogMessage::T07WarnCode { code } => {
+            LogMessage::T06WarnCode { code } => {
                 if en {
                     format!("Warning: reg.exe returned exit code {code} exporting FirewallPolicy.")
                 } else {
                     format!("Aviso: reg.exe devolvió código {code} al exportar FirewallPolicy.")
                 }
             }
-            LogMessage::T07WarnErr { err } => {
+            LogMessage::T06WarnErr { err } => {
                 if en {
                     format!("Preventive backup warning: {err}")
                 } else {
                     format!("Aviso en respaldo preventivo: {err}")
                 }
             }
-            LogMessage::T08DriveResult { letter, output } => {
+            LogMessage::T07DriveResult { letter, output } => {
                 if en {
                     format!("Drive {letter}: -> {output}")
                 } else {
                     format!("Unidad {letter}: -> {output}")
                 }
             }
-            LogMessage::T08DriveErr { letter, err } => {
+            LogMessage::T07DriveErr { letter, err } => {
                 if en {
                     format!("Could not query drive {letter}:: {err}")
                 } else {
                     format!("No se pudo consultar {letter}:: {err}")
                 }
             }
-            LogMessage::T08Minidumps { total, recent_7d } => {
+            LogMessage::T07Minidumps { total, recent_7d } => {
                 if en {
                     if *total == 0 {
                         "No crash Minidumps found.".to_string()
@@ -835,147 +758,105 @@ impl LogMessage {
                     )
                 }
             }
-            LogMessage::T08FirewallSim => {
+            LogMessage::T07FirewallSim => {
                 if en {
                     "(simulation mode) Firewall service check simulated without changes.".to_string()
                 } else {
                     "(modo simulado) Revisión de Firewall simulada sin cambios.".to_string()
                 }
             }
-            LogMessage::T08FirewallOk => {
+            LogMessage::T07FirewallOk => {
                 if en {
                     "Windows Firewall service (mpssvc) verified running.".to_string()
                 } else {
                     "Servicio de Firewall (mpssvc) verificado en ejecución.".to_string()
                 }
             }
-            LogMessage::T08FirewallWarn => {
+            LogMessage::T07FirewallWarn => {
                 if en {
                     "Windows Firewall service (mpssvc) does not appear to be running.".to_string()
                 } else {
                     "El servicio de Firewall de Windows (mpssvc) no parece estar en ejecución.".to_string()
                 }
             }
-            LogMessage::T09Sim => {
+            LogMessage::T08DismSim => {
                 if en {
-                    "(simulation mode) Would run DISM /Online /Cleanup-Image /RestoreHealth.".to_string()
+                    "(simulation mode) Would run read-only DISM /CheckHealth and /ScanHealth (without touching Windows Update).".to_string()
                 } else {
-                    "(modo simulado) Se ejecutaría DISM /Online /Cleanup-Image /RestoreHealth.".to_string()
+                    "(modo simulado) Se ejecutaría DISM /CheckHealth y /ScanHealth en modo solo lectura (sin tocar Windows Update).".to_string()
                 }
             }
-            LogMessage::T09Ok => {
+            LogMessage::T08DismOk => {
                 if en {
-                    "Windows image verified and repaired successfully.".to_string()
+                    "Windows image verified healthy (read-only DISM /ScanHealth, zero servicing modifications).".to_string()
                 } else {
-                    "Imagen de Windows verificada y reparada correctamente.".to_string()
+                    "Imagen de Windows verificada sana (DISM /ScanHealth solo lectura, sin modificar Windows Update).".to_string()
                 }
             }
-            LogMessage::T09ErrCode { code } => {
+            LogMessage::T08DismRepairableWarn { code } => {
                 if en {
-                    format!("DISM finished with error (code: {code}).")
+                    format!("DISM read-only check reported status code {code}. No WinSxS changes were made automatically; run DISM /RestoreHealth manually if needed.")
                 } else {
-                    format!("DISM finalizó con error (código: {code}).")
+                    format!("La verificación solo lectura de DISM devolvió código {code}. No se modificó WinSxS automáticamente; ejecuta DISM /RestoreHealth manualmente si procede.")
                 }
             }
-            LogMessage::T09ErrExec { err } => {
+            LogMessage::T08DismErrExec { err } => {
                 if en {
-                    format!("Error running DISM: {err}")
+                    format!("Error running read-only DISM check: {err}")
                 } else {
-                    format!("Error ejecutando DISM: {err}")
+                    format!("Error ejecutando verificación DISM solo lectura: {err}")
                 }
             }
-            LogMessage::T10Sim => {
+            LogMessage::T09SfcSim => {
                 if en {
-                    "(simulation mode) Would run DISM /StartComponentCleanup.".to_string()
+                    "(simulation mode) Would run read-only sfc /verifyonly and WMI repository check.".to_string()
                 } else {
-                    "(modo simulado) Se ejecutaría DISM /StartComponentCleanup.".to_string()
+                    "(modo simulado) Se ejecutaría sfc /verifyonly (solo lectura) y verificación del repositorio WMI.".to_string()
                 }
             }
-            LogMessage::T10Ok => {
+            LogMessage::T09SfcOk => {
                 if en {
-                    "WinSxS component cleanup completed successfully.".to_string()
+                    "Protected system files verified cleanly (sfc /verifyonly, read-only).".to_string()
                 } else {
-                    "Limpieza WinSxS completada correctamente.".to_string()
+                    "Archivos protegidos verificados correctamente (sfc /verifyonly, solo lectura).".to_string()
                 }
             }
-            LogMessage::T10ErrCode { code } => {
+            LogMessage::T09SfcWarnCode { code } => {
                 if en {
-                    format!("WinSxS finished with exit code {code}.")
+                    format!("SFC read-only verification reported code {code}. No system files were modified automatically.")
                 } else {
-                    format!("WinSxS finalizó con código {code}.")
+                    format!("La verificación solo lectura de SFC devolvió código {code}. No se modificaron archivos del sistema automáticamente.")
                 }
             }
-            LogMessage::T10ErrExec { err } => {
+            LogMessage::T09SfcErrExec { err } => {
                 if en {
-                    format!("Error during WinSxS cleanup: {err}")
+                    format!("Error running SFC verification: {err}")
                 } else {
-                    format!("Error en WinSxS: {err}")
+                    format!("Error ejecutando verificación SFC: {err}")
                 }
             }
-            LogMessage::T11SfcSim => {
+            LogMessage::T09WmiStatus { output } => {
                 if en {
-                    "(simulation mode) Would run sfc.exe /scannow.".to_string()
+                    format!("WMI repository check -> {output}")
                 } else {
-                    "(modo simulado) Se ejecutaría sfc.exe /scannow.".to_string()
+                    format!("Verificación WMI -> {output}")
                 }
             }
-            LogMessage::T11SfcOk => {
+            LogMessage::T09WmiSalvaged => {
                 if en {
-                    "SFC completed cleanly (no pending integrity violations).".to_string()
+                    "Inconsistent WMI repository detected and salvaged.".to_string()
                 } else {
-                    "SFC finalizado correctamente (sin infracciones pendientes).".to_string()
+                    "Repositorio WMI incoherente detectado y reparado de forma segura.".to_string()
                 }
             }
-            LogMessage::T11SfcWarnCode { code } => {
+            LogMessage::T09WmiWarnErr { err } => {
                 if en {
-                    format!("SFC finished with exit code {code}.")
+                    format!("WMI verification warning: {err}")
                 } else {
-                    format!("SFC finalizó con código {code}.")
+                    format!("Aviso en verificación WMI: {err}")
                 }
             }
-            LogMessage::T11SfcErrExec { err } => {
-                if en {
-                    format!("Error running SFC: {err}")
-                } else {
-                    format!("Error ejecutando SFC: {err}")
-                }
-            }
-            LogMessage::T11WmiStatus { output } => {
-                if en {
-                    format!("WMI status -> {output}")
-                } else {
-                    format!("Estado WMI -> {output}")
-                }
-            }
-            LogMessage::T11WmiCountersOk => {
-                if en {
-                    "Performance counters verified.".to_string()
-                } else {
-                    "Contadores de rendimiento verificados.".to_string()
-                }
-            }
-            LogMessage::T11WmiWarnErr { err } => {
-                if en {
-                    format!("WMI warning: {err}")
-                } else {
-                    format!("Aviso WMI: {err}")
-                }
-            }
-            LogMessage::T11WinsockSim => {
-                if en {
-                    "(simulation mode) Would reset Winsock network catalog.".to_string()
-                } else {
-                    "(modo simulado) Se restablecería el catálogo de red Winsock.".to_string()
-                }
-            }
-            LogMessage::T11WinsockOk => {
-                if en {
-                    "Winsock network catalog reset cleanly.".to_string()
-                } else {
-                    "Catálogo de red Winsock restablecido correctamente.".to_string()
-                }
-            }
-            LogMessage::T12CorruptFile { path, reason } => {
+            LogMessage::T10CorruptFile { path, reason } => {
                 let reason_txt = corrupt_reason_label(lang, *reason);
                 if en {
                     format!("CORRUPT: {path} | Reason: {reason_txt}")
@@ -983,67 +864,11 @@ impl LogMessage {
                     format!("DAÑADO: {path} | Motivo: {reason_txt}")
                 }
             }
-            LogMessage::T12Summary { corrupt, scanned } => {
+            LogMessage::T10Summary { corrupt, scanned } => {
                 if en {
                     format!("Scan completed: {corrupt} corrupt file(s) out of {scanned} scanned.")
                 } else {
                     format!("Escáner finalizado: {corrupt} dañado(s) de {scanned} analizados.")
-                }
-            }
-            LogMessage::Opt01Summary {
-                simulation,
-                files,
-                mb,
-                locked,
-            } => {
-                if en {
-                    let prefix = if *simulation { "(simulation mode) " } else { "" };
-                    format!("{prefix}Thumbnails/icons: {files} files ({mb:.2} MB), {locked} in-use skipped.")
-                } else {
-                    let prefix = if *simulation { "(modo simulado) " } else { "" };
-                    format!("{prefix}Miniaturas/iconos: {files} archivos ({mb:.2} MB), {locked} en uso omitidos.")
-                }
-            }
-            LogMessage::Opt02Summary {
-                simulation,
-                files,
-                mb,
-                skipped,
-            } => {
-                if en {
-                    let prefix = if *simulation { "(simulation mode) " } else { "" };
-                    format!("{prefix}General caches (>24h): {files} files ({mb:.2} MB), {skipped} protected.")
-                } else {
-                    let prefix = if *simulation { "(modo simulado) " } else { "" };
-                    format!("{prefix}Cachés generales (>24h): {files} archivos ({mb:.2} MB), {skipped} protegidos.")
-                }
-            }
-            LogMessage::Opt03Sim => {
-                if en {
-                    "(simulation mode) Would run ipconfig /flushdns and ie4uinit -show.".to_string()
-                } else {
-                    "(modo simulado) Se ejecutaría ipconfig /flushdns e ie4uinit -show.".to_string()
-                }
-            }
-            LogMessage::Opt03Ok => {
-                if en {
-                    "DNS cache flushed and soft icon refresh triggered.".to_string()
-                } else {
-                    "Caché DNS vaciada y refresco suave de iconos enviado.".to_string()
-                }
-            }
-            LogMessage::Opt04Sim => {
-                if en {
-                    "(simulation mode) Would configure MenuShowDelay=100ms and MouseHoverTime=150ms.".to_string()
-                } else {
-                    "(modo simulado) Se ajustarían MenuShowDelay=100ms y MouseHoverTime=150ms.".to_string()
-                }
-            }
-            LogMessage::Opt04Ok => {
-                if en {
-                    "MenuShowDelay (100ms) and MouseHoverTime (150ms) verified.".to_string()
-                } else {
-                    "MenuShowDelay (100ms) y MouseHoverTime (150ms) verificados.".to_string()
                 }
             }
             LogMessage::PawnIoInstalledHotReloaded => {
@@ -1136,10 +961,9 @@ pub struct Strings {
     pub profile_standard_desc: &'static str,
     pub profile_deep_desc: &'static str,
     pub profile_tooltip_hdr: &'static str,
-    pub btn_general_opt: &'static str,
     pub tasks_col_clean: &'static str,
     pub tasks_col_repair: &'static str,
-    pub task_labels: [&'static str; 12],
+    pub task_labels: [&'static str; 10],
     // Registro de actividad
     pub log_title: &'static str,
     pub log_empty: &'static str,
@@ -1164,6 +988,11 @@ pub struct Strings {
     pub lang_auto: &'static str,
     pub options_prefs_hdr: &'static str,
     pub opt_notify_done: &'static str,
+    pub opt_auto_check_updates: &'static str,
+    pub opt_check_updates: &'static str,
+    pub opt_checking_updates: &'static str,
+    pub opt_updates_up_to_date: &'static str,
+    pub opt_updates_failed: &'static str,
     pub options_logs_hdr: &'static str,
     pub opt_open_logs: &'static str,
     pub opt_purge_logs: &'static str,
@@ -1171,6 +1000,13 @@ pub struct Strings {
     pub opt_view_changes: &'static str,
     pub opt_show_devtools: &'static str,
     pub opt_hide_devtools: &'static str,
+    // Modal Actualización disponible
+    pub update_modal_title: &'static str,
+    pub update_modal_notes_hdr: &'static str,
+    pub update_modal_no_notes: &'static str,
+    pub update_modal_download: &'static str,
+    pub update_modal_later: &'static str,
+    pub update_modal_skip: &'static str,
     // Modal Novedades
     pub changelog_modal_prefix: &'static str,
     pub cat_architecture: &'static str,
@@ -1189,17 +1025,22 @@ pub struct Strings {
     pub status_cancelling: &'static str,
     pub status_cancelled_label: &'static str,
     pub status_eta_calc: &'static str,
+    pub eta_finishing: &'static str,
     pub status_dev_opened: &'static str,
     pub status_err_test_on: &'static str,
     pub status_err_test_off: &'static str,
     pub status_no_nvme: &'static str,
     pub status_start_maint: &'static str,
-    pub status_start_opt: &'static str,
     pub status_completed: &'static str,
     pub status_completed_errors: &'static str,
     pub status_sim_completed: &'static str,
     pub status_background_on: &'static str,
     pub status_background_off: &'static str,
+    // Bandeja del sistema (System Tray nativo)
+    pub tray_open_restore: &'static str,
+    pub tray_exit: &'static str,
+    pub tray_tip_idle: &'static str,
+    pub tray_tip_completed: &'static str,
     // Desplegable accionable (⋮) de pasos recomendados y severidades
     pub flyout_health_title: &'static str,
     pub flyout_op_warn_title: &'static str,
@@ -1285,25 +1126,22 @@ const STRINGS_ES: Strings = Strings {
     profile_standard_short: "Estándar",
     profile_deep_short: "Profundo",
     profile_basic_desc: "Limpieza ultrarrápida y riesgo cero: solo temporales del usuario y cachés ligeras inocuas.",
-    profile_standard_desc: "Mantenimiento habitual completo y seguro: temporales, cachés Windows, Papelera, DNS, Update y TRIM.",
-    profile_deep_desc: "Mantenimiento integral exhaustivo: respaldo previo, DISM, WinSxS, SFC/WMI y escáner personal.",
+    profile_standard_desc: "Mantenimiento habitual completo y seguro: temporales, WER, Papelera, DNS, TRIM/SMART y NTFS.",
+    profile_deep_desc: "Mantenimiento exhaustivo seguro para Windows Update: respaldo Registro, DISM/SFC solo lectura, WMI y escáner personal.",
     profile_tooltip_hdr: "Alcance del perfil seleccionado",
-    btn_general_opt: "Optimización general",
     tasks_col_clean: "LIMPIEZA Y MANTENIMIENTO RÁPIDO",
-    tasks_col_repair: "DIAGNÓSTICO, REPARACIÓN E INTEGRIDAD",
+    tasks_col_repair: "DIAGNÓSTICO E INTEGRIDAD SEGURA",
     task_labels: [
         "1. Temporales de usuario (%TEMP% >12h)",
         "2. Cachés ligeras (miniaturas, INetCache, UWP)",
-        "3. Temporales de sistema y cachés Windows",
+        "3. Temporales de sistema y reportes WER",
         "4. Papelera de reciclaje y caché DNS",
-        "5. Caché de Windows Update (reversible)",
-        "6. Optimización SSD (TRIM) y salud SMART",
-        "7. Respaldo preventivo del Registro",
-        "8. Comprobación NTFS, volcados y Firewall",
-        "9. Reparación de imagen Windows (DISM)",
-        "10. Limpieza de componentes antiguos (WinSxS)",
-        "11. Archivos protegidos (SFC), WMI y red",
-        "12. Escáner paralelo de archivos personales",
+        "5. Optimización SSD (TRIM) y salud SMART",
+        "6. Respaldo preventivo del Registro",
+        "7. Comprobación NTFS, volcados y Firewall",
+        "8. Verificación de imagen Windows (DISM)",
+        "9. Verificación SFC (solo lectura) y WMI",
+        "10. Escáner paralelo de archivos personales",
     ],
     log_title: "Registro de actividad",
     log_empty: "Sin eventos registrados todavía. Inicia un mantenimiento o una comprobación SMART.",
@@ -1326,6 +1164,11 @@ const STRINGS_ES: Strings = Strings {
     lang_auto: "Automático",
     options_prefs_hdr: "Preferencias",
     opt_notify_done: "Notificar con sonido al finalizar",
+    opt_auto_check_updates: "Buscar actualizaciones al iniciar",
+    opt_check_updates: "Buscar actualizaciones",
+    opt_checking_updates: "Comprobando actualizaciones...",
+    opt_updates_up_to_date: "Ya tienes la última versión",
+    opt_updates_failed: "No se pudo comprobar en GitHub",
     options_logs_hdr: "Registros, diagnóstico y versión",
     opt_open_logs: "Abrir carpeta logs",
     opt_purge_logs: "Purgar logs antiguos",
@@ -1333,6 +1176,12 @@ const STRINGS_ES: Strings = Strings {
     opt_view_changes: "Ver cambios de la última versión",
     opt_show_devtools: "Opciones desarrollador",
     opt_hide_devtools: "Ocultar opciones dev",
+    update_modal_title: "Actualización disponible",
+    update_modal_notes_hdr: "Novedades de esta versión",
+    update_modal_no_notes: "Hay una nueva versión oficial lista para descargar en GitHub Releases.",
+    update_modal_download: "Descargar en GitHub",
+    update_modal_later: "Más tarde",
+    update_modal_skip: "Omitir esta versión",
     changelog_modal_prefix: "Novedades · v",
     cat_architecture: "Arquitectura",
     cat_performance: "Rendimiento",
@@ -1348,17 +1197,21 @@ const STRINGS_ES: Strings = Strings {
     status_cancelling: "Cancelando operación de forma segura...",
     status_cancelled_label: "Cancelado",
     status_eta_calc: "ETA calculando...",
+    eta_finishing: "Finalizando...",
     status_dev_opened: "Opciones para desarrolladores activadas (Ctrl+Shift+D para ocultar).",
     status_err_test_on: "Prueba de estado de error activa (rojo) · Pulsa de nuevo para restablecer.",
     status_err_test_off: "listo · Estado normal restablecido.",
     status_no_nvme: "Datos actualizados · Sin lectura SMART NVMe directa (N/D).",
     status_start_maint: "Iniciando mantenimiento del sistema...",
-    status_start_opt: "Iniciando optimización general segura...",
     status_completed: "Completado",
     status_completed_errors: "Finalizado con errores",
     status_sim_completed: "Completado (modo simulado)",
-    status_background_on: "Modo segundo plano activo: prioridad e hilos limitados para multitarea.",
-    status_background_off: "Prioridad normal restaurada (primer plano).",
+    status_background_on: "Enviado a la bandeja del sistema (0 FPS · prioridad reducida para multitarea).",
+    status_background_off: "Ventana restaurada desde la bandeja del sistema (prioridad normal).",
+    tray_open_restore: "Abrir / Restaurar",
+    tray_exit: "Salir",
+    tray_tip_idle: "Limpia Windows · Listo en bandeja",
+    tray_tip_completed: "Limpia Windows · Mantenimiento completado",
     flyout_health_title: "Pasos recomendados del sistema",
     flyout_op_warn_title: "Avisos operativos de la última ejecución",
     flyout_thermal_title: "Guía de alerta térmica / hardware",
@@ -1442,25 +1295,22 @@ const STRINGS_EN: Strings = Strings {
     profile_standard_short: "Standard",
     profile_deep_short: "Deep",
     profile_basic_desc: "Ultra-fast, zero-risk cleanup: user temp files and lightweight caches only.",
-    profile_standard_desc: "Complete safe routine maintenance: user & system temps, Recycle Bin, DNS, Update cache, and TRIM.",
-    profile_deep_desc: "Comprehensive deep maintenance: Registry backup, DISM, WinSxS, SFC/WMI, and personal file scan.",
+    profile_standard_desc: "Complete safe routine maintenance: user & system temps, WER, Recycle Bin, DNS, TRIM/SMART, and NTFS.",
+    profile_deep_desc: "Windows Update-safe deep maintenance: Registry backup, read-only DISM/SFC, WMI check, and personal file scan.",
     profile_tooltip_hdr: "Selected profile scope",
-    btn_general_opt: "General optimization",
     tasks_col_clean: "CLEANUP & QUICK MAINTENANCE",
-    tasks_col_repair: "DIAGNOSTICS, REPAIR & INTEGRITY",
+    tasks_col_repair: "DIAGNOSTICS & SAFE INTEGRITY",
     task_labels: [
         "1. User temporary files (%TEMP% >12h)",
         "2. Light user caches (thumbs, INetCache, UWP)",
-        "3. System temp & safe Windows caches",
+        "3. System temp & WER crash reports",
         "4. Recycle Bin & DNS cache flush",
-        "5. Windows Update cache (reversible)",
-        "6. SSD TRIM optimization & SMART health",
-        "7. Preventive Registry backup",
-        "8. NTFS check, minidumps & Firewall",
-        "9. Windows image repair (DISM)",
-        "10. Obsolete component cleanup (WinSxS)",
-        "11. Protected system files (SFC), WMI & net",
-        "12. Parallel personal file integrity scan",
+        "5. SSD TRIM optimization & SMART health",
+        "6. Preventive Registry backup",
+        "7. NTFS check, minidumps & Firewall",
+        "8. Windows image check (DISM read-only)",
+        "9. Protected files (SFC read-only) & WMI",
+        "10. Parallel personal file integrity scan",
     ],
     log_title: "Activity Log",
     log_empty: "No events logged yet. Start a maintenance run or quick SMART check.",
@@ -1483,6 +1333,11 @@ const STRINGS_EN: Strings = Strings {
     lang_auto: "Automatic",
     options_prefs_hdr: "Preferences",
     opt_notify_done: "Play notification sound when finished",
+    opt_auto_check_updates: "Check for updates on startup",
+    opt_check_updates: "Check for updates",
+    opt_checking_updates: "Checking for updates...",
+    opt_updates_up_to_date: "You are on the latest version",
+    opt_updates_failed: "Could not reach GitHub Releases",
     options_logs_hdr: "Logs, diagnostics & version",
     opt_open_logs: "Open logs folder",
     opt_purge_logs: "Purge old logs",
@@ -1490,6 +1345,12 @@ const STRINGS_EN: Strings = Strings {
     opt_view_changes: "View latest version changes",
     opt_show_devtools: "Developer Options",
     opt_hide_devtools: "Hide Dev Options",
+    update_modal_title: "Update available",
+    update_modal_notes_hdr: "Release highlights",
+    update_modal_no_notes: "A new official release is ready to download from GitHub Releases.",
+    update_modal_download: "Download on GitHub",
+    update_modal_later: "Later",
+    update_modal_skip: "Skip this version",
     changelog_modal_prefix: "What's new · v",
     cat_architecture: "Architecture",
     cat_performance: "Performance",
@@ -1505,17 +1366,21 @@ const STRINGS_EN: Strings = Strings {
     status_cancelling: "Safely cancelling operation...",
     status_cancelled_label: "Cancelled",
     status_eta_calc: "Calculating ETA...",
+    eta_finishing: "Finishing...",
     status_dev_opened: "Developer Options enabled (Ctrl+Shift+D to hide).",
     status_err_test_on: "Error state test active (red) · Click again to reset.",
     status_err_test_off: "ready · Normal state restored.",
     status_no_nvme: "Data updated · Direct NVMe SMART unavailable (N/A).",
     status_start_maint: "Starting system maintenance...",
-    status_start_opt: "Starting safe general optimization...",
     status_completed: "Completed",
     status_completed_errors: "Completed with errors",
     status_sim_completed: "Completed (simulation mode)",
-    status_background_on: "Background mode active: CPU priority and threads throttled for multitasking.",
-    status_background_off: "Normal priority restored (foreground).",
+    status_background_on: "Sent to Windows System Tray (0 FPS · reduced priority for multitasking).",
+    status_background_off: "Window restored from System Tray (normal priority).",
+    tray_open_restore: "Open / Restore",
+    tray_exit: "Exit",
+    tray_tip_idle: "Limpia Windows · Ready in tray",
+    tray_tip_completed: "Limpia Windows · Maintenance completed",
     flyout_health_title: "Recommended system actions",
     flyout_op_warn_title: "Last run operational notices",
     flyout_thermal_title: "Thermal / hardware alert guidance",
@@ -1635,19 +1500,19 @@ pub fn fmt_profile_areas(lang: Language, profile: Profile, est_sec: f64) -> Stri
             format!("Áreas: Temporales de usuario · Miniaturas, INetCache y TempState UWP  |  2 tareas · {dur}")
         }
         (Language::Es, Profile::Estandar) => {
-            format!("Áreas: Usuario + Windows Temp/WER · Papelera y DNS · Update · TRIM/SMART · NTFS  |  7 tareas · {dur}")
+            format!("Áreas: Usuario + Windows Temp/WER · Papelera y DNS · TRIM/SMART · NTFS  |  6 tareas · {dur}")
         }
         (Language::Es, Profile::Profundo) => {
-            format!("Áreas: Todo Estándar + Respaldo Reg · DISM · WinSxS · SFC/WMI · Escáner personal  |  12 tareas · {dur}")
+            format!("Áreas: Todo Estándar + Reg · DISM/SFC solo lectura · WMI · Escáner personal  |  10 tareas · {dur}")
         }
         (Language::En, Profile::Basico) => {
             format!("Scope: User Temp · Thumbnails, INetCache & UWP TempState  |  2 tasks · {dur}")
         }
         (Language::En, Profile::Estandar) => {
-            format!("Scope: User + Windows Temp/WER · Recycle Bin & DNS · Update · TRIM/SMART · NTFS  |  7 tasks · {dur}")
+            format!("Scope: User + Windows Temp/WER · Recycle Bin & DNS · TRIM/SMART · NTFS  |  6 tasks · {dur}")
         }
         (Language::En, Profile::Profundo) => {
-            format!("Scope: All Standard + Reg Backup · DISM · WinSxS · SFC/WMI · Personal scan  |  12 tasks · {dur}")
+            format!("Scope: All Standard + Reg · Read-only DISM/SFC · WMI · Personal scan  |  10 tasks · {dur}")
         }
     }
 }
@@ -1675,16 +1540,16 @@ pub fn profile_tooltip_lines(lang: Language, profile: Profile) -> &'static [&'st
             "Shaders GPU y volcados crash dumps siempre protegidos",
         ],
         (Language::Es, Profile::Estandar) => &[
-            "Temporales de usuario + sistema (%WINDIR%\\Temp) y cachés WER/DO",
+            "Temporales de usuario + sistema (%WINDIR%\\Temp) y reportes WER",
             "Papelera de reciclaje y vaciado de caché DNS",
-            "Caché de Windows Update (reversible .bak) + TRIM SSD / SMART",
-            "Comprobación NTFS, volcados y Firewall (sin DISM/SFC pesados)",
+            "Optimización SSD TRIM y salud SMART NVMe (sin tocar Windows Update)",
+            "Comprobación NTFS, volcados Minidump y servicio de Firewall",
         ],
         (Language::Es, Profile::Profundo) => &[
             "Incluye todas las limpiezas del perfil Estándar",
-            "Respaldo preventivo del Registro (FirewallPolicy)",
-            "Reparación de imagen DISM, limpieza WinSxS y SFC /scannow",
-            "Repositorio WMI, Winsock y escáner paralelo de archivos personales",
+            "Respaldo preventivo del Registro (FirewallPolicy, máx. 3)",
+            "Verificación de imagen DISM (/ScanHealth) y SFC (/verifyonly) solo lectura",
+            "Verificación WMI (reparación solo si incoherente) y escáner personal v2",
         ],
         (Language::En, Profile::Basico) => &[
             "User temporary files (%TEMP%, %LOCALAPPDATA%\\Temp >12h)",
@@ -1693,16 +1558,16 @@ pub fn profile_tooltip_lines(lang: Language, profile: Profile) -> &'static [&'st
             "GPU shader caches and crash dumps always protected",
         ],
         (Language::En, Profile::Estandar) => &[
-            "User + system temp (%WINDIR%\\Temp) and safe WER/DO caches",
+            "User + system temp (%WINDIR%\\Temp) and WER crash reports",
             "Recycle Bin cleanup and DNS cache flush",
-            "Reversible Windows Update cache (.bak) + SSD TRIM / SMART",
-            "NTFS volume check, minidumps & Firewall (no slow DISM/SFC)",
+            "SSD TRIM optimization & NVMe SMART (never touches Windows Update)",
+            "NTFS volume check, minidumps & Firewall service status",
         ],
         (Language::En, Profile::Profundo) => &[
             "Includes every task from the Standard profile",
-            "Preventive Registry backup (FirewallPolicy)",
-            "DISM image repair, WinSxS component cleanup, and SFC /scannow",
-            "WMI repository, Winsock reset, and personal file integrity scan",
+            "Preventive Registry backup (FirewallPolicy, max 3)",
+            "Read-only DISM (/ScanHealth) & SFC (/verifyonly) health verification",
+            "WMI check (salvages only if inconsistent) & personal file scan v2",
         ],
     }
 }
@@ -2316,20 +2181,20 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
 
         (Language::Es, ActionGuideId::CorruptFiles) => ActionGuideContent {
             title: "Archivos personales dañados detectados",
-            summary: "El escáner de integridad (tarea 12) encontró archivos con cabeceras o estructura corrupta.",
+            summary: "El escáner de integridad (tarea 10) encontró archivos con cabeceras o estructura corrupta.",
             steps: &[
                 "Abre la carpeta logs (desde Opciones) y consulta el último Informe_*.log buscando líneas «DAÑADO:».",
                 "Restaura esos archivos desde copia de seguridad, nube o vuelve a descargarlos.",
-                "Vuelve a ejecutar la tarea 12 para confirmar 0 archivos dañados.",
+                "Vuelve a ejecutar la tarea 10 para confirmar 0 archivos dañados.",
             ],
         },
         (Language::En, ActionGuideId::CorruptFiles) => ActionGuideContent {
             title: "Corrupted personal files detected",
-            summary: "The integrity scanner (task 12) detected files with invalid headers or malformed structure.",
+            summary: "The integrity scanner (task 10) detected files with invalid headers or malformed structure.",
             steps: &[
                 "Open the logs folder (via Options) and inspect the latest Informe_*.log for \"CORRUPT:\" lines.",
                 "Restore affected files from backup/cloud or re-download them.",
-                "Re-run task 12 to confirm 0 corrupted files.",
+                "Re-run task 10 to confirm 0 corrupted files.",
             ],
         },
 
@@ -2353,22 +2218,39 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
         },
 
         // Guías para avisos operativos benignos (NO degradan el estado global del sistema)
-        (Language::Es, ActionGuideId::OperationalSoftwareDistribution) => ActionGuideContent {
-            title: "SoftwareDistribution en uso (aviso operativo T05)",
-            summary: "Windows Update mantenía bloqueada la carpeta mientras se intentaba renovar su caché. Los servicios se restauraron con seguridad y esto NO indica fallo del sistema.",
+        (Language::Es, ActionGuideId::OperationalWindowsUpdateGuard) => ActionGuideContent {
+            title: "Tarea omitida para proteger Windows Update",
+            summary: "Se detectó actividad de TrustedInstaller o un reinicio pendiente real de Windows Update/CBS. La verificación del almacén se omitió automáticamente para no interferir con parches.",
             steps: &[
-                "Abre Configuración -> Windows Update y espera a que termine cualquier descarga/instalación en curso (o pulsa «Pausar 1 semana» temporalmente).",
-                "Si el bloqueo persiste, reinicia Windows para liberar el identificador de archivo.",
-                "Vuelve a ejecutar el perfil Estándar (o solo la tarea 5) para renovar la caché.",
+                "Completa o reinicia las actualizaciones pendientes desde Configuración -> Windows Update.",
+                "Vuelve a ejecutar el perfil Profundo cuando Windows haya terminado de instalar los parches.",
             ],
         },
-        (Language::En, ActionGuideId::OperationalSoftwareDistribution) => ActionGuideContent {
-            title: "SoftwareDistribution in use (T05 operational notice)",
-            summary: "Windows Update held a file lock while refreshing its cache. Services were safely restored and this does NOT indicate a system health fault.",
+        (Language::En, ActionGuideId::OperationalWindowsUpdateGuard) => ActionGuideContent {
+            title: "Task skipped to protect Windows Update",
+            summary: "Active TrustedInstaller servicing or a real Windows Update/CBS pending reboot was detected. System store verification was skipped automatically to avoid interfering with updates.",
             steps: &[
-                "Open Settings -> Windows Update and wait for any active download/install to finish (or temporarily pause updates).",
-                "If the lock persists, restart Windows to release the open file handle.",
-                "Re-run the Standard profile (or task 5 alone) to refresh the cache.",
+                "Finish installing or restart pending updates in Settings -> Windows Update.",
+                "Re-run the Deep profile once Windows Update finishes.",
+            ],
+        },
+
+        (Language::Es, ActionGuideId::OperationalDism) => ActionGuideContent {
+            title: "Aviso en verificación de imagen DISM (T08)",
+            summary: "DISM /ScanHealth (solo lectura) detectó un estado revisable o reparable en el almacén de componentes sin modificar Windows Update automáticamente.",
+            steps: &[
+                "Comprueba si hay actualizaciones de Windows pendientes y reinicia primero.",
+                "Para reparar manualmente en PowerShell como Administrador, ejecuta: DISM /Online /Cleanup-Image /RestoreHealth",
+                "Al terminar, ejecuta opcionalmente: sfc /scannow y reinicia el equipo.",
+            ],
+        },
+        (Language::En, ActionGuideId::OperationalDism) => ActionGuideContent {
+            title: "DISM image verification notice (T08)",
+            summary: "Read-only DISM /ScanHealth detected a reviewable or repairable component store status without modifying Windows Update automatically.",
+            steps: &[
+                "Check for pending Windows Updates and restart first.",
+                "To repair manually in an elevated PowerShell prompt, run: DISM /Online /Cleanup-Image /RestoreHealth",
+                "Afterward, optionally run: sfc /scannow and restart your PC.",
             ],
         },
 
@@ -2407,7 +2289,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
         },
 
         (Language::Es, ActionGuideId::OperationalTrim) => ActionGuideContent {
-            title: "Aviso al ejecutar TRIM en disco (T06)",
+            title: "Aviso al ejecutar TRIM en disco (T05)",
             summary: "defrag.exe /L no pudo optimizar alguna unidad (p. ej. unidad externa o controlador sin TRIM).",
             steps: &[
                 "Verifica que la unidad sea un SSD interno conectado con controlador AHCI/NVMe estándar.",
@@ -2415,7 +2297,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
             ],
         },
         (Language::En, ActionGuideId::OperationalTrim) => ActionGuideContent {
-            title: "SSD TRIM notice (T06)",
+            title: "SSD TRIM notice (T05)",
             summary: "defrag.exe /L could not trim a volume (e.g. external enclosure or unsupported controller).",
             steps: &[
                 "Verify the target drive is an internal SSD using standard AHCI/NVMe drivers.",
@@ -2424,7 +2306,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
         },
 
         (Language::Es, ActionGuideId::OperationalRegBackup) => ActionGuideContent {
-            title: "Aviso en respaldo del Registro (T07)",
+            title: "Aviso en respaldo del Registro (T06)",
             summary: "reg.exe devolvió una advertencia al exportar FirewallPolicy.",
             steps: &[
                 "Ejecuta Limpia Windows como Administrador.",
@@ -2432,7 +2314,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
             ],
         },
         (Language::En, ActionGuideId::OperationalRegBackup) => ActionGuideContent {
-            title: "Registry backup notice (T07)",
+            title: "Registry backup notice (T06)",
             summary: "reg.exe reported a warning while exporting FirewallPolicy.",
             steps: &[
                 "Run Limpia Windows as Administrator.",
@@ -2441,7 +2323,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
         },
 
         (Language::Es, ActionGuideId::OperationalDriveQuery) => ActionGuideContent {
-            title: "No se pudo consultar un volumen NTFS (T08)",
+            title: "No se pudo consultar un volumen NTFS (T07)",
             summary: "fsutil dirty query no pudo acceder a una de las unidades fijas.",
             steps: &[
                 "Ejecuta Limpia Windows con permisos de Administrador.",
@@ -2449,7 +2331,7 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
             ],
         },
         (Language::En, ActionGuideId::OperationalDriveQuery) => ActionGuideContent {
-            title: "Could not query NTFS volume (T08)",
+            title: "Could not query NTFS volume (T07)",
             summary: "fsutil dirty query could not access one of the fixed volumes.",
             steps: &[
                 "Run Limpia Windows with Administrator privileges.",
@@ -2458,35 +2340,37 @@ pub fn action_guide_content(lang: Language, id: ActionGuideId) -> ActionGuideCon
         },
 
         (Language::Es, ActionGuideId::OperationalSfc) => ActionGuideContent {
-            title: "Aviso en comprobación SFC (T11)",
-            summary: "sfc /scannow finalizó con un código informativo o reparaciones pendientes de reinicio.",
+            title: "Aviso en verificación SFC solo lectura (T09)",
+            summary: "sfc /verifyonly detectó posibles infracciones de integridad en archivos protegidos sin modificar archivos automáticamente.",
             steps: &[
-                "Reinicia Windows si acabas de aplicar actualizaciones o DISM.",
-                "Consulta C:\\Windows\\Logs\\CBS\\CBS.log si el aviso se repite tras reiniciar.",
+                "Reinicia Windows si acabas de instalar actualizaciones de Windows Update.",
+                "Para reparar manualmente en PowerShell como Administrador, ejecuta primero: DISM /Online /Cleanup-Image /RestoreHealth",
+                "A continuación ejecuta: sfc /scannow y revisa C:\\Windows\\Logs\\CBS\\CBS.log si el aviso persiste.",
             ],
         },
         (Language::En, ActionGuideId::OperationalSfc) => ActionGuideContent {
-            title: "SFC scan notice (T11)",
-            summary: "sfc /scannow finished with an informational status or pending reboot repairs.",
+            title: "Read-only SFC verification notice (T09)",
+            summary: "sfc /verifyonly detected potential integrity violations in protected system files without modifying files automatically.",
             steps: &[
-                "Restart Windows if updates or DISM repairs were recently applied.",
-                "Inspect C:\\Windows\\Logs\\CBS\\CBS.log if the warning repeats after restarting.",
+                "Restart Windows if Windows Updates were recently installed.",
+                "To repair manually in an elevated PowerShell prompt, first run: DISM /Online /Cleanup-Image /RestoreHealth",
+                "Then run: sfc /scannow and inspect C:\\Windows\\Logs\\CBS\\CBS.log if the notice persists.",
             ],
         },
 
         (Language::Es, ActionGuideId::OperationalWmi) => ActionGuideContent {
-            title: "Aviso en repositorio WMI (T11)",
+            title: "Aviso en repositorio WMI (T09)",
             summary: "winmgmt informó de una advertencia al verificar el repositorio.",
             steps: &[
-                "Reinicia Windows y vuelve a ejecutar la tarea 11 si persiste el aviso.",
+                "Reinicia Windows y vuelve a ejecutar la tarea 9 si persiste el aviso.",
                 "Revisa que el servicio «Instrumental de administración de Windows» (winmgmt) no esté deshabilitado.",
             ],
         },
         (Language::En, ActionGuideId::OperationalWmi) => ActionGuideContent {
-            title: "WMI repository notice (T11)",
+            title: "WMI repository notice (T09)",
             summary: "winmgmt reported a warning while verifying the WMI repository.",
             steps: &[
-                "Restart Windows and re-run task 11 if the warning persists.",
+                "Restart Windows and re-run task 9 if the warning persists.",
                 "Ensure the \"Windows Management Instrumentation\" (winmgmt) service is enabled.",
             ],
         },
@@ -2714,8 +2598,15 @@ pub fn fmt_timeout_msg(lang: Language, timeout_sec: u64) -> String {
 
 pub fn fmt_tasks_toggle(lang: Language, selected: usize) -> String {
     match lang {
-        Language::Es => format!("Personalizar tareas individuales ({selected} de 12 seleccionadas)"),
-        Language::En => format!("Customize individual tasks ({selected} of 12 selected)"),
+        Language::Es => format!("Personalizar tareas individuales ({selected} de 10 seleccionadas)"),
+        Language::En => format!("Customize individual tasks ({selected} of 10 selected)"),
+    }
+}
+
+pub fn fmt_active_tasks_badge(lang: Language, selected: usize, total: usize) -> String {
+    match lang {
+        Language::Es => format!("{selected} de {total} tareas activas"),
+        Language::En => format!("{selected} of {total} active tasks"),
     }
 }
 
@@ -2724,12 +2615,12 @@ pub fn fmt_confirm_risk_body(lang: Language, selected: usize, profile: Profile) 
     match lang {
         Language::Es => {
             format!(
-                "Se ejecutarán {selected} tarea(s) ({p_short}) incluyendo reparación e integridad avanzada del sistema (DISM / WinSxS / SFC). ¿Deseas continuar?"
+                "Se ejecutarán {selected} tarea(s) ({p_short}) incluyendo diagnóstico avanzado de integridad (DISM / SFC solo lectura, WMI y escáner personal). ¿Deseas continuar?"
             )
         }
         Language::En => {
             format!(
-                "{selected} task(s) ({p_short}) include deep system repair and integrity actions (DISM / WinSxS / SFC). Do you want to continue?"
+                "{selected} task(s) ({p_short}) include deep system diagnostics (read-only DISM / SFC, WMI, and personal file scan). Do you want to continue?"
             )
         }
     }
@@ -2741,15 +2632,6 @@ pub fn fmt_status_start_maint(lang: Language, simulation: bool) -> String {
         format!("{} {}", s.status_start_maint, s.status_sim_tag)
     } else {
         s.status_start_maint.to_string()
-    }
-}
-
-pub fn fmt_status_start_opt(lang: Language, simulation: bool) -> String {
-    let s = tr(lang);
-    if simulation {
-        format!("{} {}", s.status_start_opt, s.status_sim_tag)
-    } else {
-        s.status_start_opt.to_string()
     }
 }
 
@@ -2847,7 +2729,8 @@ mod tests {
             ActionGuideId::FirewallInactive,
             ActionGuideId::CorruptFiles,
             ActionGuideId::LastRunErrors,
-            ActionGuideId::OperationalSoftwareDistribution,
+            ActionGuideId::OperationalWindowsUpdateGuard,
+            ActionGuideId::OperationalDism,
             ActionGuideId::OperationalRecycleBin,
             ActionGuideId::OperationalDns,
             ActionGuideId::OperationalTrim,
@@ -2960,7 +2843,9 @@ mod tests {
             files: 42,
             dirs: 3,
             mb: 12.5,
-            skipped: 7,
+            locked: 1,
+            recent: 5,
+            protected: 2,
         };
         let es = msg.render(Language::Es);
         let en = msg.render(Language::En);
@@ -2969,14 +2854,14 @@ mod tests {
         assert_ne!(es, en);
 
         let start = LogMessage::MaintenanceStart {
-            version: "1.0.0",
+            version: "1.3.0",
             profile: Profile::Profundo,
             simulation: false,
         };
         assert!(start.render(Language::Es).contains("Profundo"));
         assert!(start.render(Language::En).contains("Deep"));
 
-        let corrupt = LogMessage::T12CorruptFile {
+        let corrupt = LogMessage::T10CorruptFile {
             path: "C:\\doc.pdf".to_string(),
             reason: CorruptReason::InvalidPdfHeader,
         };

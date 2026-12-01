@@ -1,0 +1,110 @@
+{
+  "version": "1.3.2",
+  "date": "2026-12-02",
+  "defaultLocale": "en",
+  "summary": "Official v1.3.2 release featuring a built-in native GitHub update checker, cleaner hardware card order (Disk beside Disk Health), side-by-side profile info, and unified Limpia Windows branding.",
+  "changes": [
+    {
+      "priority": 1,
+      "category": "feature",
+      "title": "Native GitHub update checker with Update Available dialog",
+      "detail": "Checks official GitHub Releases asynchronously on startup (with a 6-hour cooldown and configurable toggle in Options) or on demand via Check for updates, showing a scrollable release-notes modal with Download on GitHub, Later (leaving an accent dot on Options), and Skip this version."
+    },
+    {
+      "priority": 2,
+      "category": "ui",
+      "title": "Disk activity card placed beside Disk Health and side-by-side profile info",
+      "detail": "Swapped the GPU and Disk cards so CPU, RAM, GPU, Disk, and Disk Health follow a natural layout, and positioned the profile scope preview strictly to the right of the dropdown with automatic line wrapping so it never overlaps or clips."
+    },
+    {
+      "priority": 3,
+      "category": "bugfix",
+      "title": "Accurate Spanish/English read-only DISM & SFC decoding without false positives",
+      "detail": "Improved console decoding for UTF-16 LE, OEM codepages, and live carriage-return progress percentages so healthy DISM /ScanHealth and sfc /verifyonly results never trigger false warnings."
+    },
+    {
+      "priority": 4,
+      "category": "performance",
+      "title": "Adaptive thread caps in personal file scan and strict numeric guards",
+      "detail": "Connected adaptive thread recommendations to personal integrity scanning, refreshed live adaptive duration priors before each run, restored lock-ratio baseline tracking, and added finite-value guards across ETA and adaptive models."
+    },
+    {
+      "priority": 5,
+      "category": "ui",
+      "title": "Unified Limpia Windows official release branding",
+      "detail": "Standardized visible titles and documentation under Limpia Windows as an official stable release, with English translation subtitle in README-EN."
+    }
+  ],
+  "locales": {
+    "en": {
+      "summary": "Official v1.3.2 release featuring a built-in native GitHub update checker, cleaner hardware card order (Disk beside Disk Health), side-by-side profile info, and unified Limpia Windows branding.",
+      "changes": [
+        {
+          "priority": 1,
+          "category": "feature",
+          "title": "Native GitHub update checker with Update Available dialog",
+          "detail": "Checks official GitHub Releases asynchronously on startup (with a 6-hour cooldown and configurable toggle in Options) or on demand via Check for updates, showing a scrollable release-notes modal with Download on GitHub, Later (leaving an accent dot on Options), and Skip this version."
+        },
+        {
+          "priority": 2,
+          "category": "ui",
+          "title": "Disk activity card placed beside Disk Health and side-by-side profile info",
+          "detail": "Swapped the GPU and Disk cards so CPU, RAM, GPU, Disk, and Disk Health follow a natural layout, and positioned the profile scope preview strictly to the right of the dropdown with automatic line wrapping so it never overlaps or clips."
+        },
+        {
+          "priority": 3,
+          "category": "bugfix",
+          "title": "Accurate Spanish/English read-only DISM & SFC decoding without false positives",
+          "detail": "Improved console decoding for UTF-16 LE, OEM codepages, and live carriage-return progress percentages so healthy DISM /ScanHealth and sfc /verifyonly results never trigger false warnings."
+        },
+        {
+          "priority": 4,
+          "category": "performance",
+          "title": "Adaptive thread caps in personal file scan and strict numeric guards",
+          "detail": "Connected adaptive thread recommendations to personal integrity scanning, refreshed live adaptive duration priors before each run, restored lock-ratio baseline tracking, and added finite-value guards across ETA and adaptive models."
+        },
+        {
+          "priority": 5,
+          "category": "ui",
+          "title": "Unified Limpia Windows official release branding",
+          "detail": "Standardized visible titles and documentation under Limpia Windows as an official stable release, with English translation subtitle in README-EN."
+        }
+      ]
+    },
+    "es": {
+      "summary": "Release oficial v1.3.2 con comprobador nativo de actualizaciones en GitHub, tarjetas GPU y Disco reordenadas (Disco junto a Salud del disco), panel de perfil lateral sin recortes y marca unificada Limpia Windows.",
+      "changes": [
+        {
+          "priority": 1,
+          "category": "feature",
+          "title": "Comprobador nativo de actualizaciones con ventana «Actualización disponible»",
+          "detail": "Consulta GitHub Releases de forma asíncrona al iniciar (con enfriamiento de 6 horas y ajuste configurable en Opciones) o manualmente desde Buscar actualizaciones, mostrando las notas de versión con scroll propio, Descargar en GitHub, Más tarde (dejando un punto indicador en Opciones) y Omitir esta versión."
+        },
+        {
+          "priority": 2,
+          "category": "ui",
+          "title": "Disco junto a Salud del disco e información de perfil siempre al lado",
+          "detail": "Se intercambiaron las tarjetas GPU y Disco para agrupar CPU, RAM, GPU, Disco y Salud del disco de forma natural, y la vista previa de cada perfil aparece siempre a la derecha del desplegable con ajuste multilínea sin solaparse ni recortarse."
+        },
+        {
+          "priority": 3,
+          "category": "bugfix",
+          "title": "Decodificación exacta de DISM y SFC en ES/EN sin falsos positivos",
+          "detail": "Se mejoró la lectura de consola para UTF-16 LE, páginas de códigos OEM y porcentajes en vivo con retorno de carro para evitar falsos avisos cuando DISM /ScanHealth y sfc /verifyonly informan un equipo sano."
+        },
+        {
+          "priority": 4,
+          "category": "performance",
+          "title": "Límite adaptativo de hilos en el escáner personal y blindaje numérico",
+          "detail": "Se conectó el límite de hilos recomendado al escáner de archivos personales, se actualizan las predicciones de duración antes de cada ejecución, se recuperó el baseline de archivos bloqueados y se añadieron guardas estrictas contra valores no finitos."
+        },
+        {
+          "priority": 5,
+          "category": "ui",
+          "title": "Marca oficial unificada Limpia Windows",
+          "detail": "Se consolidaron todos los títulos y documentación oficial bajo Limpia Windows como versión estable oficial, con subtítulo traducido en README-EN."
+        }
+      ]
+    }
+  }
+}
