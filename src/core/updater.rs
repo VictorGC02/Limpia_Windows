@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
@@ -135,6 +136,31 @@ impl Drop for WinHttpHandle {
             unsafe {
                 let _ = WinHttpCloseHandle(self.0);
             }
+        }
+    }
+}
+
+/// Guard RAII que garantiza la eliminación del archivo temporal `.part` si la descarga
+/// se cancela, falla o aborta antes de completar el `rename` atómico al `.zip` final.
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -407,19 +433,96 @@ pub fn reveal_file_in_explorer(path: &Path) -> bool {
         .is_ok()
 }
 
+fn run_part_download<N, F>(
+    part_path: &Path,
+    final_path: &Path,
+    total_expected: u64,
+    cancel: &AtomicBool,
+    mut next_chunk: N,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    N: FnMut(&mut [u8]) -> Result<usize, String>,
+    F: Fn(u64, u64),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
+    let _ = fs::remove_file(part_path);
+    let mut part_guard = PartFileGuard::new(part_path.to_path_buf());
+
+    let write_res: Result<usize, String> = (|| {
+        let mut file = fs::File::create(part_path).map_err(|e| format!("File create: {e}"))?;
+        let mut buf = vec![0u8; 32_768];
+        let mut total_written = 0usize;
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+
+        on_progress(0, total_expected);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
+            }
+            let read = next_chunk(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read];
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(slice.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
+                magic_len += take;
+            }
+            file.write_all(slice)
+                .map_err(|e| format!("File write: {e}"))?;
+            total_written += slice.len();
+            if total_written > MAX_RELEASE_ZIP_BYTES {
+                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
+            }
+            on_progress(total_written as u64, total_expected);
+        }
+        file.flush().map_err(|e| format!("File flush: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Descarga cancelada".to_string());
+        }
+        if total_written < MIN_RELEASE_ZIP_BYTES {
+            return Err("El archivo descargado es demasiado pequeño".to_string());
+        }
+        if magic != *b"PK\x03\x04" {
+            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
+        }
+        Ok(total_written)
+    })();
+
+    // `file` ya está cerrado al salir del closure; si hay error, `part_guard` borra `part_path` en Drop.
+    write_res?;
+
+    if final_path.exists() {
+        let _ = fs::remove_file(final_path);
+    }
+    fs::rename(part_path, final_path)
+        .map_err(|e| format!("No se pudo guardar el ZIP final: {e}"))?;
+    part_guard.disarm();
+    Ok(final_path.to_path_buf())
+}
+
 /// Descarga directamente el `.zip` portable oficial de GitHub Releases vía WinHTTP nativo (siguiendo
 /// redirecciones HTTPS de GitHub CDN) sin abrir ningún navegador, verificando cabecera ZIP (`PK\x03\x04`)
-/// y escribiendo atómicamente vía archivo temporal `.part`.
+/// y escribiendo atómicamente vía archivo temporal `.part` con limpieza RAII y cancelación atómica.
 pub fn download_release_zip_direct<F>(
     download_url: &str,
     asset_name: &str,
     expected_size: u64,
     fallback_dir: &Path,
+    cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: Fn(u64, u64),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
     if !is_valid_asset_download_url(download_url) {
         return Err("URL de descarga fuera del repositorio oficial".to_string());
     }
@@ -484,6 +587,9 @@ where
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
             .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
 
     let mut status_code = 0u32;
     let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -521,22 +627,25 @@ where
         }
     };
 
-    let write_res: Result<usize, String> = (|| {
-        let mut file = fs::File::create(&part_path).map_err(|e| format!("File create: {e}"))?;
-        let mut buf = vec![0u8; 32_768];
-        let mut total_written = 0usize;
-        let mut magic = [0u8; 4];
-        let mut magic_len = 0usize;
-
-        on_progress(0, total_expected);
-        loop {
+    run_part_download(
+        &part_path,
+        &final_path,
+        total_expected,
+        cancel,
+        |buf| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
+            }
             let mut avail = 0u32;
             unsafe {
                 WinHttpQueryDataAvailable(req.0, &mut avail)
                     .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
             }
             if avail == 0 {
-                break;
+                return Ok(0);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
             }
             let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read = 0u32;
@@ -544,46 +653,10 @@ where
                 WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read)
                     .map_err(|e| format!("WinHttpReadData: {e}"))?;
             }
-            if read == 0 {
-                break;
-            }
-            let slice = &buf[..read as usize];
-            if magic_len < 4 {
-                let take = (4 - magic_len).min(slice.len());
-                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
-                magic_len += take;
-            }
-            file.write_all(slice)
-                .map_err(|e| format!("File write: {e}"))?;
-            total_written += slice.len();
-            if total_written > MAX_RELEASE_ZIP_BYTES {
-                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
-            }
-            on_progress(total_written as u64, total_expected);
-        }
-        file.flush().map_err(|e| format!("File flush: {e}"))?;
-        if total_written < MIN_RELEASE_ZIP_BYTES {
-            return Err("El archivo descargado es demasiado pequeño".to_string());
-        }
-        if magic != *b"PK\x03\x04" {
-            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
-        }
-        Ok(total_written)
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&part_path);
-        return Err(e);
-    }
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        format!("No se pudo guardar el ZIP final: {e}")
-    })?;
-    Ok(final_path)
+            Ok(read as usize)
+        },
+        on_progress,
+    )
 }
 
 /// Ejecuta la consulta HTTPS a GitHub Releases (o devuelve el payload simulado si `WCLEAN_SIMULATE_UPDATE` está activa).
@@ -903,5 +976,130 @@ mod tests {
         );
         assert_eq!(sanitize_asset_filename("..\\evil.zip"), None);
         assert_eq!(sanitize_asset_filename("readme.txt"), None);
+    }
+
+    #[test]
+    fn part_file_is_always_deleted_on_cancel_or_mid_download_failure() {
+        let dir = std::env::temp_dir().join("limpia_win_test_updater_part_cleanup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let final_path = dir.join("LimpiaWindows-v1.3.5-win64.zip");
+        let part_path = dir.join("LimpiaWindows-v1.3.5-win64.zip.part");
+
+        // 1. Pre-cancelada en download_release_zip_direct -> retorna Err inmediato sin tocar red ni dejar .part
+        let pre_cancel = AtomicBool::new(true);
+        let pre_res = download_release_zip_direct(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.3.5/LimpiaWindows-v1.3.5-win64.zip",
+            "LimpiaWindows-v1.3.5-win64.zip",
+            128_000,
+            &dir,
+            &pre_cancel,
+            |_, _| {},
+        );
+        assert!(pre_res.is_err());
+        assert!(!part_path.exists());
+        assert!(!final_path.exists());
+
+        // 2. Cancelación a mitad de descarga (tras escribir primer bloque al .part) -> elimina .part y no crea .zip
+        let mid_cancel = AtomicBool::new(false);
+        let mut chunks_sent = 0usize;
+        let cancel_res = run_part_download(
+            &part_path,
+            &final_path,
+            131_072,
+            &mid_cancel,
+            |buf| {
+                chunks_sent += 1;
+                if chunks_sent == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    buf[4..32_768].fill(0xAA);
+                    Ok(32_768)
+                } else {
+                    Ok(32_768)
+                }
+            },
+            |downloaded, _| {
+                if downloaded > 0 {
+                    mid_cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(cancel_res.is_err());
+        assert!(!part_path.exists(), "Cancelled download must remove .part");
+        assert!(!final_path.exists());
+
+        // 3. Fallo de red a mitad de descarga -> elimina .part
+        let no_cancel = AtomicBool::new(false);
+        let mut err_chunks = 0usize;
+        let net_err = run_part_download(
+            &part_path,
+            &final_path,
+            131_072,
+            &no_cancel,
+            |buf| {
+                err_chunks += 1;
+                if err_chunks == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    Ok(32_768)
+                } else {
+                    Err("Simulated connection reset".to_string())
+                }
+            },
+            |_, _| {},
+        );
+        assert!(net_err.is_err());
+        assert!(!part_path.exists(), "Network failure must remove .part");
+        assert!(!final_path.exists());
+
+        // 4. Cabecera ZIP inválida -> elimina .part
+        let mut bad_chunks = 0usize;
+        let bad_magic = run_part_download(
+            &part_path,
+            &final_path,
+            98_304,
+            &no_cancel,
+            |buf| {
+                bad_chunks += 1;
+                if bad_chunks <= 3 {
+                    buf.fill(0x41);
+                    Ok(32_768)
+                } else {
+                    Ok(0)
+                }
+            },
+            |_, _| {},
+        );
+        assert!(bad_magic.is_err());
+        assert!(!part_path.exists(), "Invalid ZIP magic must remove .part");
+        assert!(!final_path.exists());
+
+        // 5. Descarga válida (>= 64 KB + PK\x03\x04) -> renombra a .zip y no deja .part
+        let mut ok_chunks = 0usize;
+        let ok_res = run_part_download(
+            &part_path,
+            &final_path,
+            98_304,
+            &no_cancel,
+            |buf| {
+                ok_chunks += 1;
+                if ok_chunks == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    buf[4..32_768].fill(0x55);
+                    Ok(32_768)
+                } else if ok_chunks <= 3 {
+                    buf.fill(0x55);
+                    Ok(32_768)
+                } else {
+                    Ok(0)
+                }
+            },
+            |_, _| {},
+        );
+        assert_eq!(ok_res.as_deref(), Ok(final_path.as_path()));
+        assert!(final_path.is_file());
+        assert!(!part_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

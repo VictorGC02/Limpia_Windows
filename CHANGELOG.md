@@ -4,6 +4,15 @@ Todas las novedades relevantes de **Limpia Windows** se documentan en este archi
 
 ---
 
+## v1.3.5 — Release oficial (2026-12-02)
+
+### Fiabilidad y correcciones
+- **Cancelación atómica y limpieza garantizada de `.part` en descargas directas de actualización:**
+  - `download_release_zip_direct` incorpora cancelación atómica (`AtomicBool`) tras `WinHttpReceiveResponse` y antes de cada lectura WinHTTP, junto a un guard RAII (`PartFileGuard`) que elimina automáticamente el archivo temporal `.part` si la descarga falla, se cancela o no llega a completar el `rename` final.
+  - Al cerrar la ventana (`WM_CLOSE`) o salir desde la bandeja del sistema (`IDM_TRAY_EXIT`) a mitad de descarga, la aplicación señaliza cancelación inmediata con espera acotada (`<= 250 ms`) y limpieza segura, garantizando **0 archivos `.part` corruptos o huérfanos** en la carpeta `Downloads`.
+
+---
+
 ## v1.3.4 — Release oficial (2026-12-02)
 
 ### Correcciones y mejoras directas

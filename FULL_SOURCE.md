@@ -1,13 +1,13 @@
-# Limpia Windows v1.3.4 — Código Fuente Completo
+# Limpia Windows v1.3.5 — Código Fuente Completo
 
-Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.3.4** (excluye binarios, módulos `.bin`, artefactos `dist/`, `target/` y logs locales).
+Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.3.5** (excluye binarios, módulos `.bin`, artefactos `dist/`, `target/` y logs locales).
 
 ## Índice (26 archivos)
 
 1. [`Cargo.toml`](#cargo-toml)
 2. [`build.rs`](#build-rs)
 3. [`scripts/release.ps1`](#scripts-release-ps1)
-4. [`src/Changelog-1.3.4.json`](#src-changelog-1-3-4-json)
+4. [`src/Changelog-1.3.5.json`](#src-changelog-1-3-5-json)
 5. [`src/changelog.rs`](#src-changelog-rs)
 6. [`src/core/adaptive.rs`](#src-core-adaptive-rs)
 7. [`src/core/cleaner.rs`](#src-core-cleaner-rs)
@@ -38,9 +38,9 @@ Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.
 ````toml
 [package]
 name = "limpia-windows"
-version = "1.3.4"
+version = "1.3.5"
 edition = "2021"
-description = "Limpia Windows 1.3.4 - Mantenimiento seguro, diagnóstico determinista, actualizador directo, IA ligera adaptativa y telemetría térmica para Windows"
+description = "Limpia Windows 1.3.5 - Mantenimiento seguro, diagnóstico determinista, actualizador directo, IA ligera adaptativa y telemetría térmica para Windows"
 build = "build.rs"
 
 [[bin]]
@@ -97,15 +97,13 @@ panic = "abort"
 strip = true
 ````
 
----
-
 ## `build.rs`
 
 ````rust
 use std::path::Path;
 
 fn main() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.4".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.5".to_string());
     let ver_quad = format!("{pkg_ver}.0");
 
     println!("cargo:rerun-if-changed=assets/limpia-windows_icon.ico");
@@ -171,12 +169,10 @@ fn main() {
 }
 ````
 
----
-
 ## `scripts/release.ps1`
 
 ````powershell
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$CleanTarget,
     [switch]$SkipChecks
@@ -321,88 +317,66 @@ try {
 }
 ````
 
----
-
-## `src/Changelog-1.3.4.json`
+## `src/Changelog-1.3.5.json`
 
 ````json
 {
-  "version": "1.3.4",
+  "version": "1.3.5",
   "date": "2026-12-02",
   "defaultLocale": "en",
-  "summary": "Official v1.3.4 hotfix showing the highest RAM temperature with its 1-based stick number (DIMM 1..4) and adding direct portable ZIP downloads inside the Update Available dialog without opening a browser.",
+  "summary": "Official v1.3.5 hotfix adding atomic cancellation and automatic cleanup of temporary .part files if the app is closed mid-download during a direct ZIP update.",
   "changes": [
     {
       "priority": 1,
       "category": "bugfix",
-      "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
-      "detail": "The RAM card now reports the highest temperature across all detected modules alongside the exact 1-based stick index (DIMM 1, 2, 3, or 4 — never DIMM 0), with matching 1-based labels in expanded System Specs and thermal alerts."
+      "title": "Clean cancellation and zero orphaned .part files on exit during updates",
+      "detail": "Direct portable ZIP downloads now support atomic cancellation and an automatic cleanup guard so closing the window or exiting from the system tray mid-download aborts promptly and deletes any temporary .part file without leaving corrupted leftovers in Downloads."
     },
     {
       "priority": 2,
-      "category": "feature",
-      "title": "Direct portable ZIP download from the Update Available modal",
-      "detail": "Clicking Download ZIP fetches the official release archive straight into your Downloads folder with live progress and ZIP integrity checks, then opens File Explorer highlighting the downloaded file — no web browser needed."
-    },
-    {
-      "priority": 3,
       "category": "bugfix",
-      "title": "Accurate real-time DDR4 DIMM temperatures and 1-second polling cadence",
-      "detail": "Includes the Intel I801 2-byte I2C block read fix for DDR4 thermal sensors and steady 1-second (1000 ms) live hardware monitoring."
+      "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
+      "detail": "Retains the RAM card maximum temperature reporting with exact 1-based stick labels (DIMM 1..4) across System Specs and thermal alerts, along with Intel I801 2-byte I2C block reads and steady 1-second (1000 ms) live polling."
     }
   ],
   "locales": {
     "en": {
-      "summary": "Official v1.3.4 hotfix showing the highest RAM temperature with its 1-based stick number (DIMM 1..4) and adding direct portable ZIP downloads inside the Update Available dialog without opening a browser.",
+      "summary": "Official v1.3.5 hotfix adding atomic cancellation and automatic cleanup of temporary .part files if the app is closed mid-download during a direct ZIP update.",
       "changes": [
         {
           "priority": 1,
           "category": "bugfix",
-          "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
-          "detail": "The RAM card now reports the highest temperature across all detected modules alongside the exact 1-based stick index (DIMM 1, 2, 3, or 4 — never DIMM 0), with matching 1-based labels in expanded System Specs and thermal alerts."
+          "title": "Clean cancellation and zero orphaned .part files on exit during updates",
+          "detail": "Direct portable ZIP downloads now support atomic cancellation and an automatic cleanup guard so closing the window or exiting from the system tray mid-download aborts promptly and deletes any temporary .part file without leaving corrupted leftovers in Downloads."
         },
         {
           "priority": 2,
-          "category": "feature",
-          "title": "Direct portable ZIP download from the Update Available modal",
-          "detail": "Clicking Download ZIP fetches the official release archive straight into your Downloads folder with live progress and ZIP integrity checks, then opens File Explorer highlighting the downloaded file — no web browser needed."
-        },
-        {
-          "priority": 3,
           "category": "bugfix",
-          "title": "Accurate real-time DDR4 DIMM temperatures and 1-second polling cadence",
-          "detail": "Includes the Intel I801 2-byte I2C block read fix for DDR4 thermal sensors and steady 1-second (1000 ms) live hardware monitoring."
+          "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
+          "detail": "Retains the RAM card maximum temperature reporting with exact 1-based stick labels (DIMM 1..4) across System Specs and thermal alerts, along with Intel I801 2-byte I2C block reads and steady 1-second (1000 ms) live polling."
         }
       ]
     },
     "es": {
-      "summary": "Hotfix oficial v1.3.4 que muestra la temperatura máxima de RAM indicando el módulo exacto en base 1 (DIMM 1..4) y añade descarga directa del ZIP portable desde la ventana de actualización sin abrir el navegador.",
+      "summary": "Hotfix oficial v1.3.5 que añade cancelación atómica y limpieza automática del archivo temporal .part si se cierra la aplicación a mitad de una descarga directa del ZIP de actualización.",
       "changes": [
         {
           "priority": 1,
           "category": "bugfix",
-          "title": "Temperatura máxima de RAM con número de módulo en base 1 (DIMM 1..4)",
-          "detail": "La tarjeta RAM muestra ahora la temperatura más alta entre todos los módulos detectados junto al stick exacto que la registra (DIMM 1, 2, 3 o 4, siempre desde 1 y sin DIMM 0), replicando la numeración en Especificaciones y alertas térmicas."
+          "title": "Cancelación limpia y cero archivos .part huérfanos al cerrar durante una actualización",
+          "detail": "La descarga directa del ZIP portable incorpora ahora cancelación atómica y limpieza automática garantizada para que cerrar la ventana o salir desde la bandeja a mitad de descarga aborte al instante y elimine cualquier archivo temporal .part sin dejar residuos corruptos en Descargas."
         },
         {
           "priority": 2,
-          "category": "feature",
-          "title": "Descarga directa del ZIP portable sin abrir el navegador",
-          "detail": "Al pulsar Descargar ZIP en la ventana de actualización, el paquete oficial se descarga directamente en tu carpeta de Descargas con barra de progreso en vivo y validación de cabecera ZIP, abriendo el Explorador con el archivo seleccionado."
-        },
-        {
-          "priority": 3,
           "category": "bugfix",
-          "title": "Temperaturas reales DDR4 en Intel SMBus y muestreo estable a 1 segundo",
-          "detail": "Mantiene la corrección de lectura por bloque I2C de 2 bytes para sensores térmicos DDR4 y la frecuencia estable de telemetría en vivo a 1 segundo (1000 ms)."
+          "title": "Temperatura máxima de RAM con numeración base 1 (DIMM 1..4) y muestreo a 1 segundo",
+          "detail": "Mantiene la visualización del módulo de RAM más caliente (DIMM 1..4) en tarjeta, Especificaciones y alertas térmicas, la lectura por bloque I2C de 2 bytes para Intel SMBus y la telemetría en vivo estable cada 1000 ms."
         }
       ]
     }
   }
 }
 ````
-
----
 
 ## `src/changelog.rs`
 
@@ -412,7 +386,7 @@ use std::collections::HashMap;
 
 use crate::i18n::Language;
 
-pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.4.json");
+pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.5.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChangelogEntry {
@@ -516,16 +490,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_embedded_changelog_134_json_in_en_es_and_fallback() {
+    fn parses_embedded_changelog_135_json_in_en_es_and_fallback() {
         let doc_en = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::En)
-            .expect("Changelog-1.3.4.json (en) must parse cleanly");
+            .expect("Changelog-1.3.5.json (en) must parse cleanly");
         let doc_es = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::Es)
-            .expect("Changelog-1.3.4.json (es) must parse cleanly");
+            .expect("Changelog-1.3.5.json (es) must parse cleanly");
         let doc_fb = parse_changelog_json_for_code(LATEST_CHANGELOG_JSON, "fr")
             .expect("Fallback to default locale must succeed");
 
-        assert_eq!(doc_en.version, "1.3.4");
-        assert_eq!(doc_es.version, "1.3.4");
+        assert_eq!(doc_en.version, "1.3.5");
+        assert_eq!(doc_es.version, "1.3.5");
         assert_eq!(doc_en.date, "2026-12-02");
         assert_ne!(doc_en.summary, doc_es.summary);
         assert_eq!(doc_fb.summary, doc_en.summary);
@@ -538,13 +512,14 @@ mod tests {
             "Changelog-1.3.1.json",
             "Changelog-1.3.2.json",
             "Changelog-1.3.3.json",
+            "Changelog-1.3.4.json",
         ] {
             let old_changelog = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("src")
                 .join(legacy);
             assert!(
                 !old_changelog.exists(),
-                "Previous {legacy} must be removed in v1.3.4"
+                "Previous {legacy} must be removed in v1.3.5"
             );
         }
 
@@ -581,8 +556,6 @@ mod tests {
     }
 }
 ````
-
----
 
 ## `src/core/adaptive.rs`
 
@@ -3035,8 +3008,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/core/cleaner.rs`
 
 ````rust
@@ -4603,8 +4574,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/core/mod.rs`
 
 ````rust
@@ -4620,8 +4589,6 @@ pub use tasks::{
     JobKind, LogLevel, Profile, RunOutcome, WorkerEvent, TASK_KEYS,
 };
 ````
-
----
 
 ## `src/core/safety.rs`
 
@@ -5119,8 +5086,6 @@ mod tests {
     }
 }
 ````
-
----
 
 ## `src/core/tasks.rs`
 
@@ -7709,8 +7674,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/core/updater.rs`
 
 ````rust
@@ -7720,6 +7683,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
@@ -7851,6 +7815,31 @@ impl Drop for WinHttpHandle {
             unsafe {
                 let _ = WinHttpCloseHandle(self.0);
             }
+        }
+    }
+}
+
+/// Guard RAII que garantiza la eliminación del archivo temporal `.part` si la descarga
+/// se cancela, falla o aborta antes de completar el `rename` atómico al `.zip` final.
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -8123,19 +8112,96 @@ pub fn reveal_file_in_explorer(path: &Path) -> bool {
         .is_ok()
 }
 
+fn run_part_download<N, F>(
+    part_path: &Path,
+    final_path: &Path,
+    total_expected: u64,
+    cancel: &AtomicBool,
+    mut next_chunk: N,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    N: FnMut(&mut [u8]) -> Result<usize, String>,
+    F: Fn(u64, u64),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
+    let _ = fs::remove_file(part_path);
+    let mut part_guard = PartFileGuard::new(part_path.to_path_buf());
+
+    let write_res: Result<usize, String> = (|| {
+        let mut file = fs::File::create(part_path).map_err(|e| format!("File create: {e}"))?;
+        let mut buf = vec![0u8; 32_768];
+        let mut total_written = 0usize;
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+
+        on_progress(0, total_expected);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
+            }
+            let read = next_chunk(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read];
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(slice.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
+                magic_len += take;
+            }
+            file.write_all(slice)
+                .map_err(|e| format!("File write: {e}"))?;
+            total_written += slice.len();
+            if total_written > MAX_RELEASE_ZIP_BYTES {
+                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
+            }
+            on_progress(total_written as u64, total_expected);
+        }
+        file.flush().map_err(|e| format!("File flush: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Descarga cancelada".to_string());
+        }
+        if total_written < MIN_RELEASE_ZIP_BYTES {
+            return Err("El archivo descargado es demasiado pequeño".to_string());
+        }
+        if magic != *b"PK\x03\x04" {
+            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
+        }
+        Ok(total_written)
+    })();
+
+    // `file` ya está cerrado al salir del closure; si hay error, `part_guard` borra `part_path` en Drop.
+    write_res?;
+
+    if final_path.exists() {
+        let _ = fs::remove_file(final_path);
+    }
+    fs::rename(part_path, final_path)
+        .map_err(|e| format!("No se pudo guardar el ZIP final: {e}"))?;
+    part_guard.disarm();
+    Ok(final_path.to_path_buf())
+}
+
 /// Descarga directamente el `.zip` portable oficial de GitHub Releases vía WinHTTP nativo (siguiendo
 /// redirecciones HTTPS de GitHub CDN) sin abrir ningún navegador, verificando cabecera ZIP (`PK\x03\x04`)
-/// y escribiendo atómicamente vía archivo temporal `.part`.
+/// y escribiendo atómicamente vía archivo temporal `.part` con limpieza RAII y cancelación atómica.
 pub fn download_release_zip_direct<F>(
     download_url: &str,
     asset_name: &str,
     expected_size: u64,
     fallback_dir: &Path,
+    cancel: &AtomicBool,
     on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: Fn(u64, u64),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
     if !is_valid_asset_download_url(download_url) {
         return Err("URL de descarga fuera del repositorio oficial".to_string());
     }
@@ -8200,6 +8266,9 @@ where
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
             .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Descarga cancelada".to_string());
+    }
 
     let mut status_code = 0u32;
     let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -8237,22 +8306,25 @@ where
         }
     };
 
-    let write_res: Result<usize, String> = (|| {
-        let mut file = fs::File::create(&part_path).map_err(|e| format!("File create: {e}"))?;
-        let mut buf = vec![0u8; 32_768];
-        let mut total_written = 0usize;
-        let mut magic = [0u8; 4];
-        let mut magic_len = 0usize;
-
-        on_progress(0, total_expected);
-        loop {
+    run_part_download(
+        &part_path,
+        &final_path,
+        total_expected,
+        cancel,
+        |buf| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
+            }
             let mut avail = 0u32;
             unsafe {
                 WinHttpQueryDataAvailable(req.0, &mut avail)
                     .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
             }
             if avail == 0 {
-                break;
+                return Ok(0);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Descarga cancelada".to_string());
             }
             let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read = 0u32;
@@ -8260,46 +8332,10 @@ where
                 WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read)
                     .map_err(|e| format!("WinHttpReadData: {e}"))?;
             }
-            if read == 0 {
-                break;
-            }
-            let slice = &buf[..read as usize];
-            if magic_len < 4 {
-                let take = (4 - magic_len).min(slice.len());
-                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
-                magic_len += take;
-            }
-            file.write_all(slice)
-                .map_err(|e| format!("File write: {e}"))?;
-            total_written += slice.len();
-            if total_written > MAX_RELEASE_ZIP_BYTES {
-                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
-            }
-            on_progress(total_written as u64, total_expected);
-        }
-        file.flush().map_err(|e| format!("File flush: {e}"))?;
-        if total_written < MIN_RELEASE_ZIP_BYTES {
-            return Err("El archivo descargado es demasiado pequeño".to_string());
-        }
-        if magic != *b"PK\x03\x04" {
-            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
-        }
-        Ok(total_written)
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&part_path);
-        return Err(e);
-    }
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        format!("No se pudo guardar el ZIP final: {e}")
-    })?;
-    Ok(final_path)
+            Ok(read as usize)
+        },
+        on_progress,
+    )
 }
 
 /// Ejecuta la consulta HTTPS a GitHub Releases (o devuelve el payload simulado si `WCLEAN_SIMULATE_UPDATE` está activa).
@@ -8620,10 +8656,133 @@ mod tests {
         assert_eq!(sanitize_asset_filename("..\\evil.zip"), None);
         assert_eq!(sanitize_asset_filename("readme.txt"), None);
     }
+
+    #[test]
+    fn part_file_is_always_deleted_on_cancel_or_mid_download_failure() {
+        let dir = std::env::temp_dir().join("limpia_win_test_updater_part_cleanup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let final_path = dir.join("LimpiaWindows-v1.3.5-win64.zip");
+        let part_path = dir.join("LimpiaWindows-v1.3.5-win64.zip.part");
+
+        // 1. Pre-cancelada en download_release_zip_direct -> retorna Err inmediato sin tocar red ni dejar .part
+        let pre_cancel = AtomicBool::new(true);
+        let pre_res = download_release_zip_direct(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.3.5/LimpiaWindows-v1.3.5-win64.zip",
+            "LimpiaWindows-v1.3.5-win64.zip",
+            128_000,
+            &dir,
+            &pre_cancel,
+            |_, _| {},
+        );
+        assert!(pre_res.is_err());
+        assert!(!part_path.exists());
+        assert!(!final_path.exists());
+
+        // 2. Cancelación a mitad de descarga (tras escribir primer bloque al .part) -> elimina .part y no crea .zip
+        let mid_cancel = AtomicBool::new(false);
+        let mut chunks_sent = 0usize;
+        let cancel_res = run_part_download(
+            &part_path,
+            &final_path,
+            131_072,
+            &mid_cancel,
+            |buf| {
+                chunks_sent += 1;
+                if chunks_sent == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    buf[4..32_768].fill(0xAA);
+                    Ok(32_768)
+                } else {
+                    Ok(32_768)
+                }
+            },
+            |downloaded, _| {
+                if downloaded > 0 {
+                    mid_cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(cancel_res.is_err());
+        assert!(!part_path.exists(), "Cancelled download must remove .part");
+        assert!(!final_path.exists());
+
+        // 3. Fallo de red a mitad de descarga -> elimina .part
+        let no_cancel = AtomicBool::new(false);
+        let mut err_chunks = 0usize;
+        let net_err = run_part_download(
+            &part_path,
+            &final_path,
+            131_072,
+            &no_cancel,
+            |buf| {
+                err_chunks += 1;
+                if err_chunks == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    Ok(32_768)
+                } else {
+                    Err("Simulated connection reset".to_string())
+                }
+            },
+            |_, _| {},
+        );
+        assert!(net_err.is_err());
+        assert!(!part_path.exists(), "Network failure must remove .part");
+        assert!(!final_path.exists());
+
+        // 4. Cabecera ZIP inválida -> elimina .part
+        let mut bad_chunks = 0usize;
+        let bad_magic = run_part_download(
+            &part_path,
+            &final_path,
+            98_304,
+            &no_cancel,
+            |buf| {
+                bad_chunks += 1;
+                if bad_chunks <= 3 {
+                    buf.fill(0x41);
+                    Ok(32_768)
+                } else {
+                    Ok(0)
+                }
+            },
+            |_, _| {},
+        );
+        assert!(bad_magic.is_err());
+        assert!(!part_path.exists(), "Invalid ZIP magic must remove .part");
+        assert!(!final_path.exists());
+
+        // 5. Descarga válida (>= 64 KB + PK\x03\x04) -> renombra a .zip y no deja .part
+        let mut ok_chunks = 0usize;
+        let ok_res = run_part_download(
+            &part_path,
+            &final_path,
+            98_304,
+            &no_cancel,
+            |buf| {
+                ok_chunks += 1;
+                if ok_chunks == 1 {
+                    buf[..4].copy_from_slice(b"PK\x03\x04");
+                    buf[4..32_768].fill(0x55);
+                    Ok(32_768)
+                } else if ok_chunks <= 3 {
+                    buf.fill(0x55);
+                    Ok(32_768)
+                } else {
+                    Ok(0)
+                }
+            },
+            |_, _| {},
+        );
+        assert_eq!(ok_res.as_deref(), Ok(final_path.as_path()));
+        assert!(final_path.is_file());
+        assert!(!part_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 ````
-
----
 
 ## `src/eta.rs`
 
@@ -9484,8 +9643,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/hardware/gpu_temp.rs`
 
 ````rust
@@ -9907,8 +10064,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/hardware/mod.rs`
 
 ````rust
@@ -9929,8 +10084,6 @@ pub use telemetry::{
     SpecsThermalContext, SystemSpecs, TelemetrySampler, VolumeSpaceInfo,
 };
 ````
-
----
 
 ## `src/hardware/nvme.rs`
 
@@ -10566,8 +10719,6 @@ mod tests {
     }
 }
 ````
-
----
 
 ## `src/hardware/pawnio.rs`
 
@@ -11964,8 +12115,6 @@ mod tests {
     }
 }
 ````
-
----
 
 ## `src/hardware/telemetry.rs`
 
@@ -13934,8 +14083,6 @@ mod tests {
     }
 }
 ````
-
----
 
 ## `src/i18n.rs`
 
@@ -16828,8 +16975,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/main.rs`
 
 ````rust
@@ -16853,7 +16998,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
 };
 
-pub const APP_VERSION: &str = "1.3.4";
+pub const APP_VERSION: &str = "1.3.5";
 pub const WINDOW_CLASS: &str = "LimpiaWindowsNativeD2DClass";
 pub const WINDOW_TITLE: &str = "Limpia Windows";
 pub const WM_APP_RESTORE_FROM_TRAY: u32 = WM_APP + 3;
@@ -16896,8 +17041,6 @@ fn main() {
     }
 }
 ````
-
----
 
 ## `src/metrics.rs`
 
@@ -19402,8 +19545,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/ui/layout.rs`
 
 ````rust
@@ -20783,8 +20924,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/ui/mod.rs`
 
 ````rust
@@ -20832,8 +20971,9 @@ use crate::core::adaptive::{
 };
 use crate::core::updater::{
     check_latest_release, download_release_zip_direct, open_release_url_in_browser,
-    reveal_file_in_explorer, should_run_auto_update_check, should_show_update_popup,
-    simulated_update_version, UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
+    resolve_downloads_dir, reveal_file_in_explorer, sanitize_asset_filename,
+    should_run_auto_update_check, should_show_update_popup, simulated_update_version,
+    UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
 };
 use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
@@ -21166,6 +21306,22 @@ impl AppWindow {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
         });
+    }
+
+    fn cancel_update_download_for_exit(&mut self) {
+        if let Some(flag) = self.state.update_download_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(done) = self.state.update_download_done.take() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(part_path) = self.state.update_download_part_path.take() {
+            let _ = fs::remove_file(part_path);
+        }
+        self.state.update_download_rx = None;
     }
 
     fn spawn_hw_probe(&mut self, mode: HwProbeMode) {
@@ -21763,6 +21919,9 @@ impl AppWindow {
                 }
                 UpdateDownloadEvent::Completed(path) => {
                     self.state.update_download_rx = None;
+                    self.state.update_download_cancel = None;
+                    self.state.update_download_done = None;
+                    self.state.update_download_part_path = None;
                     self.state.update_badge_pending = false;
                     let _ = reveal_file_in_explorer(&path);
                     self.state.update_download_status = UpdateDownloadStatus::Completed(path);
@@ -21771,6 +21930,9 @@ impl AppWindow {
                 }
                 UpdateDownloadEvent::Failed(err) => {
                     self.state.update_download_rx = None;
+                    self.state.update_download_cancel = None;
+                    self.state.update_download_done = None;
+                    self.state.update_download_part_path = None;
                     self.state.update_download_status = UpdateDownloadStatus::Failed(err);
                     self.recompute_layout();
                     dirty = true;
@@ -21779,6 +21941,9 @@ impl AppWindow {
         }
         if dl_disconnected {
             self.state.update_download_rx = None;
+            self.state.update_download_cancel = None;
+            self.state.update_download_done = None;
+            self.state.update_download_part_path = None;
         }
 
         // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
@@ -22821,7 +22986,16 @@ impl AppWindow {
                                     .map(std::path::Path::to_path_buf)
                                     .unwrap_or_else(|| self.state.paths.logs_dir.clone());
                                 let (tx, rx) = mpsc::channel();
+                                let dl_cancel = Arc::new(AtomicBool::new(false));
+                                let dl_done = Arc::new(AtomicBool::new(false));
+                                let part_path = sanitize_asset_filename(&asset_name).map(|clean| {
+                                    resolve_downloads_dir(&fallback_dir)
+                                        .join(format!("{clean}.part"))
+                                });
                                 self.state.update_download_rx = Some(rx);
+                                self.state.update_download_cancel = Some(Arc::clone(&dl_cancel));
+                                self.state.update_download_done = Some(Arc::clone(&dl_done));
+                                self.state.update_download_part_path = part_path;
                                 self.state.update_download_status =
                                     UpdateDownloadStatus::Downloading {
                                         downloaded: 0,
@@ -22829,6 +23003,13 @@ impl AppWindow {
                                     };
                                 let hwnd_raw = self.hwnd.0 as isize;
                                 std::thread::spawn(move || {
+                                    struct DoneGuard(Arc<AtomicBool>);
+                                    impl Drop for DoneGuard {
+                                        fn drop(&mut self) {
+                                            self.0.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    let _done_guard = DoneGuard(dl_done);
                                     let wake = || unsafe {
                                         let _ = PostMessageW(
                                             HWND(hwnd_raw as *mut _),
@@ -22842,6 +23023,7 @@ impl AppWindow {
                                         &asset_name,
                                         expected_size,
                                         &fallback_dir,
+                                        &dl_cancel,
                                         |downloaded, total| {
                                             let _ = tx.send(UpdateDownloadEvent::Progress {
                                                 downloaded,
@@ -23520,6 +23702,7 @@ unsafe extern "system" fn wnd_proc(
                                 if let Some(stop) = &app.state.telemetry_stop {
                                     stop.store(true, Ordering::SeqCst);
                                 }
+                                app.cancel_update_download_for_exit();
                                 set_current_process_background_priority(false);
                                 app.tray.remove_icon();
                                 let _ = DestroyWindow(hwnd);
@@ -23543,6 +23726,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(stop) = &app.state.telemetry_stop {
                 stop.store(true, Ordering::SeqCst);
             }
+            app.cancel_update_download_for_exit();
             set_current_process_background_priority(false);
             app.tray.remove_icon();
             let _ = DestroyWindow(hwnd);
@@ -23552,6 +23736,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(stop) = &app.state.telemetry_stop {
                 stop.store(true, Ordering::SeqCst);
             }
+            app.cancel_update_download_for_exit();
             app.tray.remove_icon();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
@@ -23562,8 +23747,6 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 ````
-
----
 
 ## `src/ui/renderer.rs`
 
@@ -27416,8 +27599,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/ui/state.rs`
 
 ````rust
@@ -28143,6 +28324,9 @@ pub struct AppState {
     pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
     pub update_rx: Option<Receiver<UpdateCheckResult>>,
     pub update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
+    pub update_download_cancel: Option<Arc<AtomicBool>>,
+    pub update_download_done: Option<Arc<AtomicBool>>,
+    pub update_download_part_path: Option<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -28331,6 +28515,9 @@ impl AppState {
             pawnio_install_rx: None,
             update_rx: None,
             update_download_rx: None,
+            update_download_cancel: None,
+            update_download_done: None,
+            update_download_part_path: None,
         }
     }
 
@@ -29334,8 +29521,6 @@ mod tests {
 }
 ````
 
----
-
 ## `src/ui/theme.rs`
 
 ````rust
@@ -29580,8 +29765,6 @@ pub fn apply_dwm_window_theme(hwnd: HWND, pal: &Palette) {
     }
 }
 ````
-
----
 
 ## `src/ui/tray.rs`
 
@@ -30026,4 +30209,3 @@ mod tests {
     }
 }
 ````
-

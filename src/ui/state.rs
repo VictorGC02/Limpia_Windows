@@ -720,6 +720,9 @@ pub struct AppState {
     pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
     pub update_rx: Option<Receiver<UpdateCheckResult>>,
     pub update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
+    pub update_download_cancel: Option<Arc<AtomicBool>>,
+    pub update_download_done: Option<Arc<AtomicBool>>,
+    pub update_download_part_path: Option<std::path::PathBuf>,
 }
 
 impl AppState {
@@ -908,6 +911,9 @@ impl AppState {
             pawnio_install_rx: None,
             update_rx: None,
             update_download_rx: None,
+            update_download_cancel: None,
+            update_download_done: None,
+            update_download_part_path: None,
         }
     }
 

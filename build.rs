@@ -1,7 +1,7 @@
 use std::path::Path;
 
 fn main() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.4".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.5".to_string());
     let ver_quad = format!("{pkg_ver}.0");
 
     println!("cargo:rerun-if-changed=assets/limpia-windows_icon.ico");

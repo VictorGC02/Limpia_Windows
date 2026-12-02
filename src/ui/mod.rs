@@ -42,8 +42,9 @@ use crate::core::adaptive::{
 };
 use crate::core::updater::{
     check_latest_release, download_release_zip_direct, open_release_url_in_browser,
-    reveal_file_in_explorer, should_run_auto_update_check, should_show_update_popup,
-    simulated_update_version, UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
+    resolve_downloads_dir, reveal_file_in_explorer, sanitize_asset_filename,
+    should_run_auto_update_check, should_show_update_popup, simulated_update_version,
+    UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
 };
 use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
@@ -376,6 +377,22 @@ impl AppWindow {
                 let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
         });
+    }
+
+    fn cancel_update_download_for_exit(&mut self) {
+        if let Some(flag) = self.state.update_download_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(done) = self.state.update_download_done.take() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Some(part_path) = self.state.update_download_part_path.take() {
+            let _ = fs::remove_file(part_path);
+        }
+        self.state.update_download_rx = None;
     }
 
     fn spawn_hw_probe(&mut self, mode: HwProbeMode) {
@@ -973,6 +990,9 @@ impl AppWindow {
                 }
                 UpdateDownloadEvent::Completed(path) => {
                     self.state.update_download_rx = None;
+                    self.state.update_download_cancel = None;
+                    self.state.update_download_done = None;
+                    self.state.update_download_part_path = None;
                     self.state.update_badge_pending = false;
                     let _ = reveal_file_in_explorer(&path);
                     self.state.update_download_status = UpdateDownloadStatus::Completed(path);
@@ -981,6 +1001,9 @@ impl AppWindow {
                 }
                 UpdateDownloadEvent::Failed(err) => {
                     self.state.update_download_rx = None;
+                    self.state.update_download_cancel = None;
+                    self.state.update_download_done = None;
+                    self.state.update_download_part_path = None;
                     self.state.update_download_status = UpdateDownloadStatus::Failed(err);
                     self.recompute_layout();
                     dirty = true;
@@ -989,6 +1012,9 @@ impl AppWindow {
         }
         if dl_disconnected {
             self.state.update_download_rx = None;
+            self.state.update_download_cancel = None;
+            self.state.update_download_done = None;
+            self.state.update_download_part_path = None;
         }
 
         // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
@@ -2031,7 +2057,16 @@ impl AppWindow {
                                     .map(std::path::Path::to_path_buf)
                                     .unwrap_or_else(|| self.state.paths.logs_dir.clone());
                                 let (tx, rx) = mpsc::channel();
+                                let dl_cancel = Arc::new(AtomicBool::new(false));
+                                let dl_done = Arc::new(AtomicBool::new(false));
+                                let part_path = sanitize_asset_filename(&asset_name).map(|clean| {
+                                    resolve_downloads_dir(&fallback_dir)
+                                        .join(format!("{clean}.part"))
+                                });
                                 self.state.update_download_rx = Some(rx);
+                                self.state.update_download_cancel = Some(Arc::clone(&dl_cancel));
+                                self.state.update_download_done = Some(Arc::clone(&dl_done));
+                                self.state.update_download_part_path = part_path;
                                 self.state.update_download_status =
                                     UpdateDownloadStatus::Downloading {
                                         downloaded: 0,
@@ -2039,6 +2074,13 @@ impl AppWindow {
                                     };
                                 let hwnd_raw = self.hwnd.0 as isize;
                                 std::thread::spawn(move || {
+                                    struct DoneGuard(Arc<AtomicBool>);
+                                    impl Drop for DoneGuard {
+                                        fn drop(&mut self) {
+                                            self.0.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    let _done_guard = DoneGuard(dl_done);
                                     let wake = || unsafe {
                                         let _ = PostMessageW(
                                             HWND(hwnd_raw as *mut _),
@@ -2052,6 +2094,7 @@ impl AppWindow {
                                         &asset_name,
                                         expected_size,
                                         &fallback_dir,
+                                        &dl_cancel,
                                         |downloaded, total| {
                                             let _ = tx.send(UpdateDownloadEvent::Progress {
                                                 downloaded,
@@ -2730,6 +2773,7 @@ unsafe extern "system" fn wnd_proc(
                                 if let Some(stop) = &app.state.telemetry_stop {
                                     stop.store(true, Ordering::SeqCst);
                                 }
+                                app.cancel_update_download_for_exit();
                                 set_current_process_background_priority(false);
                                 app.tray.remove_icon();
                                 let _ = DestroyWindow(hwnd);
@@ -2753,6 +2797,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(stop) = &app.state.telemetry_stop {
                 stop.store(true, Ordering::SeqCst);
             }
+            app.cancel_update_download_for_exit();
             set_current_process_background_priority(false);
             app.tray.remove_icon();
             let _ = DestroyWindow(hwnd);
@@ -2762,6 +2807,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(stop) = &app.state.telemetry_stop {
                 stop.store(true, Ordering::SeqCst);
             }
+            app.cancel_update_download_for_exit();
             app.tray.remove_icon();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
