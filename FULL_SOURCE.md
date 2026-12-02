@@ -1,46 +1,46 @@
-# Limpia Windows v1.3.2 — Full Source Code
+# Limpia Windows v1.3.3 — Código Fuente Completo
 
-Single-document snapshot containing the complete source code of **Limpia Windows v1.3.2** (26 files, 29,066 lines total). Strictly excludes binaries, logs, local artifacts, and sensitive data.
+Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.3.3** (excluye binarios, módulos `.bin`, artefactos `dist/`, `target/` y logs locales).
 
-## Table of Contents
+## Índice (26 archivos)
 
-- `Cargo.toml` (59 lines)
-- `build.rs` (67 lines)
-- `scripts/release.ps1` (143 lines)
-- `src/Changelog-1.3.2.json` (110 lines)
-- `src/changelog.rs` (167 lines)
-- `src/core/adaptive.rs` (2446 lines)
-- `src/core/cleaner.rs` (1561 lines)
-- `src/core/mod.rs` (11 lines)
-- `src/core/safety.rs` (492 lines)
-- `src/core/tasks.rs` (2582 lines)
-- `src/core/updater.rs` (544 lines)
-- `src/eta.rs` (854 lines)
-- `src/hardware/gpu_temp.rs` (416 lines)
-- `src/hardware/mod.rs` (16 lines)
-- `src/hardware/nvme.rs` (630 lines)
-- `src/hardware/pawnio.rs` (1265 lines)
-- `src/hardware/telemetry.rs` (1935 lines)
-- `src/i18n.rs` (2871 lines)
-- `src/main.rs` (62 lines)
-- `src/metrics.rs` (2498 lines)
-- `src/ui/layout.rs` (1360 lines)
-- `src/ui/mod.rs` (2666 lines)
-- `src/ui/renderer.rs` (3744 lines)
-- `src/ui/state.rs` (1888 lines)
-- `src/ui/theme.rs` (240 lines)
-- `src/ui/tray.rs` (439 lines)
+1. [`Cargo.toml`](#cargo-toml)
+2. [`build.rs`](#build-rs)
+3. [`scripts/release.ps1`](#scripts-release-ps1)
+4. [`src/Changelog-1.3.3.json`](#src-changelog-1-3-3-json)
+5. [`src/changelog.rs`](#src-changelog-rs)
+6. [`src/core/adaptive.rs`](#src-core-adaptive-rs)
+7. [`src/core/cleaner.rs`](#src-core-cleaner-rs)
+8. [`src/core/mod.rs`](#src-core-mod-rs)
+9. [`src/core/safety.rs`](#src-core-safety-rs)
+10. [`src/core/tasks.rs`](#src-core-tasks-rs)
+11. [`src/core/updater.rs`](#src-core-updater-rs)
+12. [`src/eta.rs`](#src-eta-rs)
+13. [`src/hardware/gpu_temp.rs`](#src-hardware-gpu-temp-rs)
+14. [`src/hardware/mod.rs`](#src-hardware-mod-rs)
+15. [`src/hardware/nvme.rs`](#src-hardware-nvme-rs)
+16. [`src/hardware/pawnio.rs`](#src-hardware-pawnio-rs)
+17. [`src/hardware/telemetry.rs`](#src-hardware-telemetry-rs)
+18. [`src/i18n.rs`](#src-i18n-rs)
+19. [`src/main.rs`](#src-main-rs)
+20. [`src/metrics.rs`](#src-metrics-rs)
+21. [`src/ui/layout.rs`](#src-ui-layout-rs)
+22. [`src/ui/mod.rs`](#src-ui-mod-rs)
+23. [`src/ui/renderer.rs`](#src-ui-renderer-rs)
+24. [`src/ui/state.rs`](#src-ui-state-rs)
+25. [`src/ui/theme.rs`](#src-ui-theme-rs)
+26. [`src/ui/tray.rs`](#src-ui-tray-rs)
 
 ---
 
 ## `Cargo.toml`
 
-```toml
+````toml
 [package]
 name = "limpia-windows"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
-description = "Limpia Windows 1.3.2 - Mantenimiento seguro, diagnóstico determinista, actualizador nativo, IA ligera adaptativa y telemetría térmica para Windows"
+description = "Limpia Windows 1.3.3 - Mantenimiento seguro, diagnóstico determinista, actualizador nativo, IA ligera adaptativa y telemetría térmica para Windows"
 build = "build.rs"
 
 [[bin]]
@@ -95,17 +95,17 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-```
+````
 
 ---
 
 ## `build.rs`
 
-```rust
+````rust
 use std::path::Path;
 
 fn main() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.2".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.3".to_string());
     let ver_quad = format!("{pkg_ver}.0");
 
     println!("cargo:rerun-if-changed=assets/limpia-windows_icon.ico");
@@ -169,14 +169,14 @@ fn main() {
         }
     }
 }
-```
+````
 
 ---
 
 ## `scripts/release.ps1`
 
-```powershell
-﻿[CmdletBinding()]
+````powershell
+[CmdletBinding()]
 param(
     [switch]$CleanTarget,
     [switch]$SkipChecks
@@ -319,136 +319,118 @@ try {
 } finally {
     Pop-Location
 }
-```
+````
 
 ---
 
-## `src/Changelog-1.3.2.json`
+## `src/Changelog-1.3.3.json`
 
-```json
+````json
 {
-  "version": "1.3.2",
+  "version": "1.3.3",
   "date": "2026-12-02",
   "defaultLocale": "en",
-  "summary": "Official v1.3.2 release featuring a built-in native GitHub update checker, cleaner hardware card order (Disk beside Disk Health), side-by-side profile info, and unified Limpia Windows branding.",
+  "summary": "Official v1.3.3 hotfix fixing static DDR4 RAM temperatures on Intel SMBus controllers and restoring the balanced 1-second (1000 ms) live hardware telemetry cadence.",
   "changes": [
     {
       "priority": 1,
-      "category": "feature",
-      "title": "Native GitHub update checker with Update Available dialog",
-      "detail": "Checks official GitHub Releases asynchronously on startup (with a 6-hour cooldown and configurable toggle in Options) or on demand via Check for updates, showing a scrollable release-notes modal with Download on GitHub, Later (leaving an accent dot on Options), and Skip this version."
+      "category": "bugfix",
+      "title": "Accurate real-time DDR4 DIMM temperatures on Intel PCH SMBus",
+      "detail": "Switched JEDEC JC-42.4 / TSE2004 thermal reads to 2-byte I2C block transfers (read-only, with automatic fallback to word reads), resolving the Intel I801 unaligned MMIO byte-corruption bug that froze DIMM readings at 33 °C. Also increased SMBus mutex tolerance for smoother coexistence with HWiNFO64, iCUE, and OpenRGB."
     },
     {
       "priority": 2,
-      "category": "ui",
-      "title": "Disk activity card placed beside Disk Health and side-by-side profile info",
-      "detail": "Swapped the GPU and Disk cards so CPU, RAM, GPU, Disk, and Disk Health follow a natural layout, and positioned the profile scope preview strictly to the right of the dropdown with automatic line wrapping so it never overlaps or clips."
+      "category": "performance",
+      "title": "Restored 1-second (1000 ms) live telemetry polling cadence",
+      "detail": "Returned visible hardware monitoring (CPU, RAM, GPU, Disk, and thermal sensors) to a steady 1 Hz (1000 ms) cadence for calmer readouts and lower background overhead, while preserving 2000 ms polling when minimized to tray."
     },
     {
       "priority": 3,
-      "category": "bugfix",
-      "title": "Accurate Spanish/English read-only DISM & SFC decoding without false positives",
-      "detail": "Improved console decoding for UTF-16 LE, OEM codepages, and live carriage-return progress percentages so healthy DISM /ScanHealth and sfc /verifyonly results never trigger false warnings."
+      "category": "feature",
+      "title": "Native GitHub update checker with Update Available dialog",
+      "detail": "Checks official GitHub Releases asynchronously on startup (6-hour cooldown and toggle in Options) or on demand via Check for updates, showing release notes with Download on GitHub, Later, and Skip this version."
     },
     {
       "priority": 4,
-      "category": "performance",
-      "title": "Adaptive thread caps in personal file scan and strict numeric guards",
-      "detail": "Connected adaptive thread recommendations to personal integrity scanning, refreshed live adaptive duration priors before each run, restored lock-ratio baseline tracking, and added finite-value guards across ETA and adaptive models."
-    },
-    {
-      "priority": 5,
       "category": "ui",
-      "title": "Unified Limpia Windows official release branding",
-      "detail": "Standardized visible titles and documentation under Limpia Windows as an official stable release, with English translation subtitle in README-EN."
+      "title": "Refined hardware card order and side-by-side profile info",
+      "detail": "Places Disk directly beside Disk Health (CPU, RAM, GPU, Disk, Disk Health), renders the profile info card strictly beside the dropdown without overlap, and unifies all visible titles under Limpia Windows."
     }
   ],
   "locales": {
     "en": {
-      "summary": "Official v1.3.2 release featuring a built-in native GitHub update checker, cleaner hardware card order (Disk beside Disk Health), side-by-side profile info, and unified Limpia Windows branding.",
+      "summary": "Official v1.3.3 hotfix fixing static DDR4 RAM temperatures on Intel SMBus controllers and restoring the balanced 1-second (1000 ms) live hardware telemetry cadence.",
       "changes": [
         {
           "priority": 1,
-          "category": "feature",
-          "title": "Native GitHub update checker with Update Available dialog",
-          "detail": "Checks official GitHub Releases asynchronously on startup (with a 6-hour cooldown and configurable toggle in Options) or on demand via Check for updates, showing a scrollable release-notes modal with Download on GitHub, Later (leaving an accent dot on Options), and Skip this version."
+          "category": "bugfix",
+          "title": "Accurate real-time DDR4 DIMM temperatures on Intel PCH SMBus",
+          "detail": "Switched JEDEC JC-42.4 / TSE2004 thermal reads to 2-byte I2C block transfers (read-only, with automatic fallback to word reads), resolving the Intel I801 unaligned MMIO byte-corruption bug that froze DIMM readings at 33 °C. Also increased SMBus mutex tolerance for smoother coexistence with HWiNFO64, iCUE, and OpenRGB."
         },
         {
           "priority": 2,
-          "category": "ui",
-          "title": "Disk activity card placed beside Disk Health and side-by-side profile info",
-          "detail": "Swapped the GPU and Disk cards so CPU, RAM, GPU, Disk, and Disk Health follow a natural layout, and positioned the profile scope preview strictly to the right of the dropdown with automatic line wrapping so it never overlaps or clips."
+          "category": "performance",
+          "title": "Restored 1-second (1000 ms) live telemetry polling cadence",
+          "detail": "Returned visible hardware monitoring (CPU, RAM, GPU, Disk, and thermal sensors) to a steady 1 Hz (1000 ms) cadence for calmer readouts and lower background overhead, while preserving 2000 ms polling when minimized to tray."
         },
         {
           "priority": 3,
-          "category": "bugfix",
-          "title": "Accurate Spanish/English read-only DISM & SFC decoding without false positives",
-          "detail": "Improved console decoding for UTF-16 LE, OEM codepages, and live carriage-return progress percentages so healthy DISM /ScanHealth and sfc /verifyonly results never trigger false warnings."
+          "category": "feature",
+          "title": "Native GitHub update checker with Update Available dialog",
+          "detail": "Checks official GitHub Releases asynchronously on startup (6-hour cooldown and toggle in Options) or on demand via Check for updates, showing release notes with Download on GitHub, Later, and Skip this version."
         },
         {
           "priority": 4,
-          "category": "performance",
-          "title": "Adaptive thread caps in personal file scan and strict numeric guards",
-          "detail": "Connected adaptive thread recommendations to personal integrity scanning, refreshed live adaptive duration priors before each run, restored lock-ratio baseline tracking, and added finite-value guards across ETA and adaptive models."
-        },
-        {
-          "priority": 5,
           "category": "ui",
-          "title": "Unified Limpia Windows official release branding",
-          "detail": "Standardized visible titles and documentation under Limpia Windows as an official stable release, with English translation subtitle in README-EN."
+          "title": "Refined hardware card order and side-by-side profile info",
+          "detail": "Places Disk directly beside Disk Health (CPU, RAM, GPU, Disk, Disk Health), renders the profile info card strictly beside the dropdown without overlap, and unifies all visible titles under Limpia Windows."
         }
       ]
     },
     "es": {
-      "summary": "Release oficial v1.3.2 con comprobador nativo de actualizaciones en GitHub, tarjetas GPU y Disco reordenadas (Disco junto a Salud del disco), panel de perfil lateral sin recortes y marca unificada Limpia Windows.",
+      "summary": "Hotfix oficial v1.3.3 que corrige las temperaturas estáticas de RAM DDR4 en controladores SMBus de Intel y restaura la cadencia equilibrada de telemetría en vivo a 1 segundo (1000 ms).",
       "changes": [
         {
           "priority": 1,
-          "category": "feature",
-          "title": "Comprobador nativo de actualizaciones con ventana «Actualización disponible»",
-          "detail": "Consulta GitHub Releases de forma asíncrona al iniciar (con enfriamiento de 6 horas y ajuste configurable en Opciones) o manualmente desde Buscar actualizaciones, mostrando las notas de versión con scroll propio, Descargar en GitHub, Más tarde (dejando un punto indicador en Opciones) y Omitir esta versión."
+          "category": "bugfix",
+          "title": "Temperaturas reales por DIMM DDR4 en Intel PCH SMBus",
+          "detail": "Las lecturas térmicas JEDEC JC-42.4 / TSE2004 ahora usan transferencias de bloque I2C de 2 bytes (estrictamente solo lectura, con fallback automático a lectura de palabra), corrigiendo el fallo de lectura MMIO no alineada de Intel I801 que dejaba los módulos congelados en 33 °C. Se amplió además la tolerancia del mutex SMBus para convivir sin cortes con HWiNFO64, iCUE y OpenRGB."
         },
         {
           "priority": 2,
-          "category": "ui",
-          "title": "Disco junto a Salud del disco e información de perfil siempre al lado",
-          "detail": "Se intercambiaron las tarjetas GPU y Disco para agrupar CPU, RAM, GPU, Disco y Salud del disco de forma natural, y la vista previa de cada perfil aparece siempre a la derecha del desplegable con ajuste multilínea sin solaparse ni recortarse."
+          "category": "performance",
+          "title": "Restaurada la frecuencia de muestreo de telemetría a 1 segundo (1000 ms)",
+          "detail": "La monitorización en vivo visible (CPU, RAM, GPU, Disco y sensores térmicos) vuelve a su cadencia estable de 1 Hz (1000 ms) para ofrecer lecturas más estables y menor carga en segundo plano, manteniendo 2000 ms minimizada en bandeja."
         },
         {
           "priority": 3,
-          "category": "bugfix",
-          "title": "Decodificación exacta de DISM y SFC en ES/EN sin falsos positivos",
-          "detail": "Se mejoró la lectura de consola para UTF-16 LE, páginas de códigos OEM y porcentajes en vivo con retorno de carro para evitar falsos avisos cuando DISM /ScanHealth y sfc /verifyonly informan un equipo sano."
+          "category": "feature",
+          "title": "Comprobador nativo de actualizaciones con ventana «Actualización disponible»",
+          "detail": "Consulta GitHub Releases de forma asíncrona al iniciar (enfriamiento de 6 horas y ajuste en Opciones) o manualmente desde Buscar actualizaciones, mostrando las notas de versión con Descargar en GitHub, Más tarde y Omitir esta versión."
         },
         {
           "priority": 4,
-          "category": "performance",
-          "title": "Límite adaptativo de hilos en el escáner personal y blindaje numérico",
-          "detail": "Se conectó el límite de hilos recomendado al escáner de archivos personales, se actualizan las predicciones de duración antes de cada ejecución, se recuperó el baseline de archivos bloqueados y se añadieron guardas estrictas contra valores no finitos."
-        },
-        {
-          "priority": 5,
           "category": "ui",
-          "title": "Marca oficial unificada Limpia Windows",
-          "detail": "Se consolidaron todos los títulos y documentación oficial bajo Limpia Windows como versión estable oficial, con subtítulo traducido en README-EN."
+          "title": "Orden natural de sensores e información de perfil siempre al lado",
+          "detail": "Coloca Disco directamente junto a Salud del disco (CPU, RAM, GPU, Disco y Salud del disco), mantiene la tarjeta informativa de perfil siempre a la derecha del desplegable sin solapamientos y unifica todos los títulos bajo Limpia Windows."
         }
       ]
     }
   }
 }
-```
+````
 
 ---
 
 ## `src/changelog.rs`
 
-```rust
+````rust
 use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::i18n::Language;
 
-pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.2.json");
+pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.3.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChangelogEntry {
@@ -552,29 +534,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_embedded_changelog_132_json_in_en_es_and_fallback() {
+    fn parses_embedded_changelog_133_json_in_en_es_and_fallback() {
         let doc_en = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::En)
-            .expect("Changelog-1.3.2.json (en) must parse cleanly");
+            .expect("Changelog-1.3.3.json (en) must parse cleanly");
         let doc_es = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::Es)
-            .expect("Changelog-1.3.2.json (es) must parse cleanly");
+            .expect("Changelog-1.3.3.json (es) must parse cleanly");
         let doc_fb = parse_changelog_json_for_code(LATEST_CHANGELOG_JSON, "fr")
             .expect("Fallback to default locale must succeed");
 
-        assert_eq!(doc_en.version, "1.3.2");
-        assert_eq!(doc_es.version, "1.3.2");
+        assert_eq!(doc_en.version, "1.3.3");
+        assert_eq!(doc_es.version, "1.3.3");
         assert_eq!(doc_en.date, "2026-12-02");
         assert_ne!(doc_en.summary, doc_es.summary);
         assert_eq!(doc_fb.summary, doc_en.summary);
         assert_eq!(doc_en.entries.len(), doc_es.entries.len());
         assert!(!doc_en.entries.is_empty());
 
-        for legacy in ["Changelog-1.1.4.json", "Changelog-1.3.0.json", "Changelog-1.3.1.json"] {
+        for legacy in [
+            "Changelog-1.1.4.json",
+            "Changelog-1.3.0.json",
+            "Changelog-1.3.1.json",
+            "Changelog-1.3.2.json",
+        ] {
             let old_changelog = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("src")
                 .join(legacy);
             assert!(
                 !old_changelog.exists(),
-                "Previous {legacy} must be removed in v1.3.2"
+                "Previous {legacy} must be removed in v1.3.3"
             );
         }
 
@@ -610,13 +597,13 @@ mod tests {
         assert!(parse_changelog_json_for_lang("{ invalid json", Language::Es).is_err());
     }
 }
-```
+````
 
 ---
 
 ## `src/core/adaptive.rs`
 
-```rust
+````rust
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -3063,13 +3050,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-```
+````
 
 ---
 
 ## `src/core/cleaner.rs`
 
-```rust
+````rust
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -4631,13 +4618,13 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
-```
+````
 
 ---
 
 ## `src/core/mod.rs`
 
-```rust
+````rust
 pub mod adaptive;
 pub mod cleaner;
 pub mod safety;
@@ -4649,13 +4636,13 @@ pub use tasks::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
     JobKind, LogLevel, Profile, RunOutcome, WorkerEvent, TASK_KEYS,
 };
-```
+````
 
 ---
 
 ## `src/core/safety.rs`
 
-```rust
+````rust
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -5148,13 +5135,13 @@ mod tests {
             .starts_with(r"\\?\"));
     }
 }
-```
+````
 
 ---
 
 ## `src/core/tasks.rs`
 
-```rust
+````rust
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
@@ -7737,13 +7724,13 @@ mod tests {
         assert!(!dism_output_reports_corruption(&dism_chunks.join("\n")));
     }
 }
-```
+````
 
 ---
 
 ## `src/core/updater.rs`
 
-```rust
+````rust
 use serde::Deserialize;
 use std::ffi::c_void;
 use windows::core::PCWSTR;
@@ -8288,13 +8275,13 @@ mod tests {
         assert!(should_show_update_popup(&sim_rel, "1.3.2", Some("9.9.9"), false));
     }
 }
-```
+````
 
 ---
 
 ## `src/eta.rs`
 
-```rust
+````rust
 use std::collections::HashMap;
 
 use crate::i18n::{tr, Language};
@@ -9149,13 +9136,13 @@ mod tests {
         assert!(!line.contains("NaN") && !line.contains("inf"));
     }
 }
-```
+````
 
 ---
 
 ## `src/hardware/gpu_temp.rs`
 
-```rust
+````rust
 use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::{PCSTR, PCWSTR};
@@ -9572,13 +9559,13 @@ mod tests {
         assert_eq!(validate_gpu_temp_c(92), Some(92));
     }
 }
-```
+````
 
 ---
 
 ## `src/hardware/mod.rs`
 
-```rust
+````rust
 pub mod gpu_temp;
 pub mod nvme;
 pub mod pawnio;
@@ -9595,13 +9582,13 @@ pub use telemetry::{
     collect_system_specs_localized, is_windows_dark_theme, LiveTelemetry, PendingRebootReason,
     SpecsThermalContext, SystemSpecs, TelemetrySampler, VolumeSpaceInfo,
 };
-```
+````
 
 ---
 
 ## `src/hardware/nvme.rs`
 
-```rust
+````rust
 use serde::Serialize;
 use std::ffi::c_void;
 use windows::core::PCWSTR;
@@ -10232,13 +10219,13 @@ mod tests {
         );
     }
 }
-```
+````
 
 ---
 
 ## `src/hardware/pawnio.rs`
 
-```rust
+````rust
 use std::ffi::c_void;
 use std::fs;
 use std::io::Write;
@@ -10272,7 +10259,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use crate::hardware::telemetry::reg_read_sz;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MUTEX_TIMEOUT_MS: u32 = 30;
+const MUTEX_TIMEOUT_MS: u32 = 80;
 const MUTEX_SMBUS: &str = "Global\\Access_SMBUS.HTP.Method";
 const MUTEX_PCI: &str = "Global\\Access_PCI";
 
@@ -10284,6 +10271,7 @@ const AMD_SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 const I2C_SMBUS_READ: u64 = 1;
 const I2C_SMBUS_BYTE_DATA: u64 = 2;
 const I2C_SMBUS_WORD_DATA: u64 = 3;
+const I2C_SMBUS_I2C_BLOCK_DATA: u64 = 8;
 
 pub const PAWNIO_RELEASES_URL: &str = "https://github.com/namazso/PawnIO.Setup/releases/latest";
 const PAWNIO_SETUP_HOST: &str = "github.com";
@@ -10668,7 +10656,6 @@ pub struct PawnIoThermalProvider {
     smbus_mod: Option<SmbusModule>,
     _lib: Option<PawnIoLibrary>,
     cpu_brand: String,
-    tick_counter: u64,
     last_ram_avg_c: Option<i32>,
     last_ram_dimms_c: Vec<i32>,
     available: bool,
@@ -10690,7 +10677,6 @@ impl PawnIoThermalProvider {
             smbus_mod: None,
             _lib: None,
             cpu_brand: cpu_brand.to_string(),
-            tick_counter: 0,
             last_ram_avg_c: None,
             last_ram_dimms_c: Vec::new(),
             available: false,
@@ -10707,7 +10693,6 @@ impl PawnIoThermalProvider {
         self._lib = None;
         self.last_ram_avg_c = None;
         self.last_ram_dimms_c = Vec::new();
-        self.tick_counter = 0;
         self.available = false;
 
         if is_pawnio_simulated_absent(simulate_absent) {
@@ -10781,9 +10766,9 @@ impl PawnIoThermalProvider {
         }
     }
 
-    /// Toma una muestra térmica:
-    /// - CPU en cada tick (MSR/SMN es instantáneo en microsegundos).
-    /// - RAM solo en los sensores validados a ~1 Hz (cada 4 ticks del hilo de 4 Hz) bajo mutex SMBus.
+    /// Toma una muestra térmica a 1 Hz (sincronizada con el bucle de telemetría de 1000 ms):
+    /// - CPU vía MSR/SMN.
+    /// - RAM solo en los sensores ya validados en modo solo lectura bajo mutex SMBus.
     pub fn sample(&mut self) -> PawnIoThermalSample {
         if !self.available {
             return PawnIoThermalSample::default();
@@ -10804,21 +10789,15 @@ impl PawnIoThermalProvider {
             CpuModule::None => (None, None),
         };
 
-        // Sondeo ligero RAM ~1 Hz (cada 4 ticks en bucle de 4 Hz; tick 0 lee de inmediato)
-        let should_poll_ram = self.tick_counter.is_multiple_of(4);
-        self.tick_counter = self.tick_counter.wrapping_add(1);
-
         let mut ram_temp_source = None;
         if let Some(sm) = &self.smbus_mod {
             if !sm.sensors.is_empty() {
                 ram_temp_source = Some(sm.source_name);
-                if should_poll_ram {
-                    if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
-                        self.last_ram_avg_c = avg;
-                        self.last_ram_dimms_c = dimms;
-                    }
-                    // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
+                if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
+                    self.last_ram_avg_c = avg;
+                    self.last_ram_dimms_c = dimms;
                 }
+                // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
             }
         }
 
@@ -10900,6 +10879,40 @@ fn smbus_read_word(handle: &PawnIoModuleHandle, addr: u8, reg: u8) -> Option<u16
     }
 }
 
+/// Extrae una palabra big-endian de 16 bits desde la respuesta de `I2C_SMBUS_I2C_BLOCK_DATA`
+/// (`out[0]` = longitud en bytes, `out[1]` = bytes empaquetados en orden de recepción: MSB en bits 0..8, LSB en bits 8..16).
+pub fn unpack_i2c_block_word_be(out: &[u64], returned: usize) -> Option<u16> {
+    if returned < 2 || out.len() < 2 || out[0] < 2 {
+        return None;
+    }
+    let msb = (out[1] & 0xFF) as u8;
+    let lsb = ((out[1] >> 8) & 0xFF) as u8;
+    Some(u16::from_be_bytes([msb, lsb]))
+}
+
+/// Lee un registro JEDEC de 16 bits (big-endian en el bus) de forma estrictamente solo lectura.
+///
+/// Prioriza `I2C_SMBUS_I2C_BLOCK_DATA` de 2 bytes (que lee `SMBBLKDAT` byte a byte) para evitar
+/// el bug de lectura MMIO de 16 bits no alineada en `SMBHSTDAT0` (`SMBMBAR + 5`) presente en
+/// `SmbusI801` en chipsets Intel PCH, donde `I2C_SMBUS_WORD_DATA` corrompe `SMBHSTDAT1` (LSB).
+/// Si el controlador no soporta bloque I2C (p. ej. algunos SMBus AMD), hace fallback automático a `WORD_DATA`.
+fn smbus_read_word_be(handle: &PawnIoModuleHandle, addr: u8, reg: u8) -> Option<u16> {
+    let block_input = [
+        u64::from(addr),
+        I2C_SMBUS_READ,
+        u64::from(reg),
+        I2C_SMBUS_I2C_BLOCK_DATA,
+        2,
+    ];
+    let mut block_out = [0u64; 5];
+    if let Some(n) = handle.execute(b"ioctl_smbus_xfer\0", &block_input, &mut block_out) {
+        if let Some(be) = unpack_i2c_block_word_be(&block_out, n) {
+            return Some(be);
+        }
+    }
+    smbus_read_word(handle, addr, reg).map(u16::swap_bytes)
+}
+
 /// Descubrimiento único, estrictamente solo lectura, de sensores térmicos DIMM:
 /// - DDR4 JEDEC TSE2004 / JC-42.4 (`0x18..=0x1F`)
 /// - DDR5 JEDEC SPD5118 (`0x50..=0x57`)
@@ -10913,23 +10926,20 @@ fn discover_ram_sensors_readonly(handle: &PawnIoModuleHandle) -> Vec<DiscoveredR
 
     // 1. DDR4 JEDEC TSOD / TSE2004 (0x18..=0x1F)
     for addr in 0x18u8..=0x1Fu8 {
-        let Some(cap_raw) = smbus_read_word(handle, addr, 0x00) else {
+        let Some(cap) = smbus_read_word_be(handle, addr, 0x00) else {
             continue;
         };
-        let Some(mfg_raw) = smbus_read_word(handle, addr, 0x06) else {
+        let Some(mfg) = smbus_read_word_be(handle, addr, 0x06) else {
             continue;
         };
-        let Some(dev_raw) = smbus_read_word(handle, addr, 0x07) else {
+        let Some(dev) = smbus_read_word_be(handle, addr, 0x07) else {
             continue;
         };
-        let cap = cap_raw.swap_bytes();
-        let mfg = mfg_raw.swap_bytes();
-        let dev = dev_raw.swap_bytes();
         if !looks_like_jc42_sensor(cap, mfg, dev) {
             continue;
         }
-        if let Some(temp_raw) = smbus_read_word(handle, addr, 0x05) {
-            if decode_jc42_temp_c(temp_raw).is_some() {
+        if let Some(temp_be) = smbus_read_word_be(handle, addr, 0x05) {
+            if decode_jc42_temp_be_c(temp_be).is_some() {
                 found.push(DiscoveredRamSensor {
                     address: addr,
                     kind: RamSensorKind::Ddr4Jc42,
@@ -10976,8 +10986,8 @@ fn poll_ram_sensors_readonly(
     let mut vals = Vec::with_capacity(sensors.len());
     for s in sensors {
         let reading = match s.kind {
-            RamSensorKind::Ddr4Jc42 => smbus_read_word(handle, s.address, 0x05)
-                .and_then(decode_jc42_temp_c),
+            RamSensorKind::Ddr4Jc42 => smbus_read_word_be(handle, s.address, 0x05)
+                .and_then(decode_jc42_temp_be_c),
             RamSensorKind::Ddr5Spd5118 => {
                 match (
                     smbus_read_byte(handle, s.address, 0x31),
@@ -11069,10 +11079,10 @@ pub fn looks_like_jc42_sensor(cap_be: u16, mfg_be: u16, dev_be: u16) -> bool {
     true
 }
 
-/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004.
-pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
-    let be = raw_smbus_word.swap_bytes();
-    let raw13 = be & 0x1FFF;
+/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004
+/// ya normalizado a orden big-endian (`MSB << 8 | LSB`).
+pub fn decode_jc42_temp_be_c(be_word: u16) -> Option<f32> {
+    let raw13 = be_word & 0x1FFF;
     let signed = if (raw13 & 0x1000) != 0 {
         (raw13 | 0xE000) as i16
     } else {
@@ -11084,6 +11094,13 @@ pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004
+/// a partir de una palabra SMBus cruda en orden little-endian (`WORD_DATA`).
+#[cfg(test)]
+pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
+    decode_jc42_temp_be_c(raw_smbus_word.swap_bytes())
 }
 
 /// Decodifica los registros `MR49` (`0x31`, LSB) y `MR50` (`0x32`, MSB) de DDR5 JEDEC SPD5118.
@@ -11464,6 +11481,39 @@ mod tests {
     }
 
     #[test]
+    fn i2c_block_word_unpack_decodes_intel_i801_ddr4_jc42_readings() {
+        // Lecturas reales capturadas vía I2C_SMBUS_I2C_BLOCK_DATA (2 bytes) en Intel I801 + 4x DDR4:
+        // byte 0 (MSB) en bits 0..8, byte 1 (LSB) en bits 8..16 de out[1]
+        let cases = [
+            ([2u64, 0x9CC2, 0, 0, 0], 0xC29Cu16, 41.75f32),
+            ([2u64, 0xACC2, 0, 0, 0], 0xC2ACu16, 42.75f32),
+            ([2u64, 0x90C2, 0, 0, 0], 0xC290u16, 41.00f32),
+        ];
+        for (out, expected_be, expected_c) in cases {
+            let be = unpack_i2c_block_word_be(&out, 2).expect("valid 2-byte I2C block must unpack");
+            assert_eq!(be, expected_be);
+            let temp = decode_jc42_temp_be_c(be).expect("valid JC-42.4 temp must decode");
+            assert!((temp - expected_c).abs() < 0.01);
+        }
+
+        // Identificación de fabricante/dispositivo STTS2004 (0x104A / 0x2201) y GT34TS04 (0x1C85 / 0x2221)
+        let st_mfg = unpack_i2c_block_word_be(&[2, 0x4A10], 2).unwrap();
+        let st_dev = unpack_i2c_block_word_be(&[2, 0x0122], 2).unwrap();
+        assert_eq!((st_mfg, st_dev), (0x104A, 0x2201));
+        assert!(looks_like_jc42_sensor(0x006F, st_mfg, st_dev));
+
+        let gt_mfg = unpack_i2c_block_word_be(&[2, 0x851C], 2).unwrap();
+        let gt_dev = unpack_i2c_block_word_be(&[2, 0x2122], 2).unwrap();
+        assert_eq!((gt_mfg, gt_dev), (0x1C85, 0x2221));
+        assert!(looks_like_jc42_sensor(0x00EF, gt_mfg, gt_dev));
+
+        // Buffers incompletos o con longitud < 2 deben devolverse como None (activando fallback)
+        assert_eq!(unpack_i2c_block_word_be(&[1, 0x9CC2], 2), None);
+        assert_eq!(unpack_i2c_block_word_be(&[2, 0x9CC2], 1), None);
+        assert_eq!(unpack_i2c_block_word_be(&[2], 2), None);
+    }
+
+    #[test]
     fn pawnio_prompt_policy_is_deterministic() {
         // Sin PawnIO y no descartado -> mostrar diálogo
         assert!(should_show_pawnio_prompt(false, false));
@@ -11504,13 +11554,13 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
-```
+````
 
 ---
 
 ## `src/hardware/telemetry.rs`
 
-```rust
+````rust
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -13446,13 +13496,13 @@ mod tests {
         assert!((fallback - 88.0).abs() < 0.01);
     }
 }
-```
+````
 
 ---
 
 ## `src/i18n.rs`
 
-```rust
+````rust
 use serde::{Deserialize, Serialize};
 use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserDefaultUILanguage};
 
@@ -16324,13 +16374,13 @@ mod tests {
         assert!(corrupt.render(Language::En).contains("Invalid PDF header"));
     }
 }
-```
+````
 
 ---
 
 ## `src/main.rs`
 
-```rust
+````rust
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod changelog;
@@ -16351,7 +16401,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
 };
 
-pub const APP_VERSION: &str = "1.3.2";
+pub const APP_VERSION: &str = "1.3.3";
 pub const WINDOW_CLASS: &str = "LimpiaWindowsNativeD2DClass";
 pub const WINDOW_TITLE: &str = "Limpia Windows";
 pub const WM_APP_RESTORE_FROM_TRAY: u32 = WM_APP + 3;
@@ -16393,13 +16443,13 @@ fn main() {
         let _ = ui::run_app();
     }
 }
-```
+````
 
 ---
 
 ## `src/metrics.rs`
 
-```rust
+````rust
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -18898,13 +18948,13 @@ mod tests {
         assert_eq!(roundtrip.last_update_check_epoch, 1_800_000_000);
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/layout.rs`
 
-```rust
+````rust
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::i18n::{action_guide_content, tr};
@@ -20265,13 +20315,13 @@ mod tests {
         }
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/mod.rs`
 
-```rust
+````rust
 pub mod layout;
 pub mod renderer;
 pub mod state;
@@ -20508,7 +20558,7 @@ impl AppWindow {
     }
 
     /// Hilo de telemetría en segundo plano (CPU, RAM, Disco, GPU y sensores térmicos):
-    /// - 4 Hz (250 ms) mientras la ventana es visible (sin repintar Direct2D en idle gracias a huella diferencial).
+    /// - 1 Hz (1000 ms) mientras la ventana es visible (sin repintar Direct2D en idle gracias a huella diferencial).
     /// - 0.5 Hz (2000 ms) automático al minimizar u ocultar en bandeja, sin despertar el hilo UI.
     fn spawn_telemetry_worker(&mut self) {
         let (tx, rx) = mpsc::channel();
@@ -20558,11 +20608,11 @@ impl AppWindow {
                         );
                     }
                 }
-                // Visible: 5 * 50 ms = 250 ms (4 Hz) | Minimizada/bandeja: 20 * 100 ms = 2000 ms (0.5 Hz)
+                // Visible: 20 * 50 ms = 1000 ms (1 Hz) | Minimizada/bandeja: 20 * 100 ms = 2000 ms (0.5 Hz)
                 let (slices, slice_ms) = if minimized_w.load(Ordering::Relaxed) {
                     (20, 100)
                 } else {
-                    (5, 50)
+                    (20, 50)
                 };
                 for _ in 0..slices {
                     if stop_w.load(Ordering::Relaxed)
@@ -20930,7 +20980,7 @@ impl AppWindow {
         }
         // Restaura siempre prioridad NORMAL_PRIORITY_CLASS al volver a primer plano
         set_current_process_background_priority(false);
-        // Restaura cadencia normal de telemetría (4 Hz) y fuerza muestreo inmediato
+        // Restaura cadencia normal de telemetría (1 Hz) y fuerza muestreo inmediato
         if let Some(min_flag) = &self.state.window_minimized {
             min_flag.store(false, Ordering::Relaxed);
         }
@@ -21080,7 +21130,7 @@ impl AppWindow {
         let lang = self.state.lang();
         let s = tr(lang);
 
-        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH/NVML, PawnIO a 4 Hz)
+        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH/NVML, PawnIO a 1 Hz)
         let mut latest_tel = None;
         if let Some(rx) = &self.state.telemetry_rx {
             while let Ok(sample) = rx.try_recv() {
@@ -22938,13 +22988,13 @@ unsafe extern "system" fn wnd_proc(
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/renderer.rs`
 
-```rust
+````rust
 use std::cell::RefCell;
 
 use windows::core::{w, Result, HRESULT};
@@ -26136,7 +26186,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.2.json` localizado) con Fluent 2 Motion.
+    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.3.json` localizado) con Fluent 2 Motion.
     fn draw_changelog_modal(&self, e: f32) {
         let e = e.clamp(0.0, 1.0);
         let l = self.layout;
@@ -26555,7 +26605,7 @@ impl<'a> DrawCtx<'a> {
             true,
         );
 
-        // Insignia de versión v1.3.2 -> vX.Y.Z + título de la release
+        // Insignia de versión v1.3.3 -> vX.Y.Z + título de la release
         let remote_ver = self
             .state
             .update_available
@@ -26689,13 +26739,13 @@ mod tests {
         assert!(hw_tile_shows_ssd_temp(4), "SALUD DEL DISCO tile must display SSD temperature");
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/state.rs`
 
-```rust
+````rust
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -28584,13 +28634,13 @@ mod tests {
         assert!(deep_eta > full_eta);
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/theme.rs`
 
-```rust
+````rust
 use std::ffi::c_void;
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -28831,13 +28881,13 @@ pub fn apply_dwm_window_theme(hwnd: HWND, pal: &Palette) {
         );
     }
 }
-```
+````
 
 ---
 
 ## `src/ui/tray.rs`
 
-```rust
+````rust
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -29277,4 +29327,5 @@ mod tests {
         assert_eq!(tip_nid.uFlags.0 & NIF_INFO.0, 0);
     }
 }
-```
+````
+

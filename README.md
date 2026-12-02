@@ -4,7 +4,7 @@
 
 **Herramienta nativa x64 para Windows 11: limpieza, mantenimiento y monitorización de hardware, ultraligera y escrita en Rust.**
 
-[![Release](https://img.shields.io/badge/Release-v1.3.2-10b981?style=flat-square)](https://github.com/VictorGC02/Limpia_Windows/releases)
+[![Release](https://img.shields.io/badge/Release-v1.3.3-10b981?style=flat-square)](https://github.com/VictorGC02/Limpia_Windows/releases)
 ![Platform](https://img.shields.io/badge/Windows_11-x64_Native-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Built with](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
 ![Portable](https://img.shields.io/badge/Portable-~1.5_MB_EXE-10b981?style=flat-square)
@@ -18,9 +18,9 @@
 </div>
 
 > [!NOTE]
-> **Release oficial v1.3.2 para Windows 11 (x64).**
+> **Release oficial v1.3.3 para Windows 11 (x64).**
 > - ¿Quieres previsualizar cualquier limpieza sin borrar archivos? Activa el **Modo simulación (Dry-Run)** desde Opciones de desarrollador (`Ctrl + Shift + D`).
-> - Incluye comprobador nativo de actualizaciones en **Opciones (`⚙`)** y protección completa para Windows Update.
+> - Incluye comprobador nativo de actualizaciones en **Opciones (`⚙`)**, telemetría live estable a **1 s (1 Hz)** con temperaturas reales por DIMM DDR4/DDR5 (vía PawnIO solo lectura) y protección completa para Windows Update.
 > - ¿Has encontrado un problema o sugerencia? Compártelo en [Issues](https://github.com/VictorGC02/Limpia_Windows/issues).
 
 ## ✨ Características destacadas

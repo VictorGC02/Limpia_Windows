@@ -234,7 +234,7 @@ impl AppWindow {
     }
 
     /// Hilo de telemetría en segundo plano (CPU, RAM, Disco, GPU y sensores térmicos):
-    /// - 4 Hz (250 ms) mientras la ventana es visible (sin repintar Direct2D en idle gracias a huella diferencial).
+    /// - 1 Hz (1000 ms) mientras la ventana es visible (sin repintar Direct2D en idle gracias a huella diferencial).
     /// - 0.5 Hz (2000 ms) automático al minimizar u ocultar en bandeja, sin despertar el hilo UI.
     fn spawn_telemetry_worker(&mut self) {
         let (tx, rx) = mpsc::channel();
@@ -284,11 +284,11 @@ impl AppWindow {
                         );
                     }
                 }
-                // Visible: 5 * 50 ms = 250 ms (4 Hz) | Minimizada/bandeja: 20 * 100 ms = 2000 ms (0.5 Hz)
+                // Visible: 20 * 50 ms = 1000 ms (1 Hz) | Minimizada/bandeja: 20 * 100 ms = 2000 ms (0.5 Hz)
                 let (slices, slice_ms) = if minimized_w.load(Ordering::Relaxed) {
                     (20, 100)
                 } else {
-                    (5, 50)
+                    (20, 50)
                 };
                 for _ in 0..slices {
                     if stop_w.load(Ordering::Relaxed)
@@ -656,7 +656,7 @@ impl AppWindow {
         }
         // Restaura siempre prioridad NORMAL_PRIORITY_CLASS al volver a primer plano
         set_current_process_background_priority(false);
-        // Restaura cadencia normal de telemetría (4 Hz) y fuerza muestreo inmediato
+        // Restaura cadencia normal de telemetría (1 Hz) y fuerza muestreo inmediato
         if let Some(min_flag) = &self.state.window_minimized {
             min_flag.store(false, Ordering::Relaxed);
         }
@@ -806,7 +806,7 @@ impl AppWindow {
         let lang = self.state.lang();
         let s = tr(lang);
 
-        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH/NVML, PawnIO a 4 Hz)
+        // 0. Telemetría live (CPU, RAM, Disco, GPU PDH/NVML, PawnIO a 1 Hz)
         let mut latest_tel = None;
         if let Some(rx) = &self.state.telemetry_rx {
             while let Ok(sample) = rx.try_recv() {

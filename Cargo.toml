@@ -1,8 +1,8 @@
 [package]
 name = "limpia-windows"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
-description = "Limpia Windows 1.3.2 - Mantenimiento seguro, diagnóstico determinista, actualizador nativo, IA ligera adaptativa y telemetría térmica para Windows"
+description = "Limpia Windows 1.3.3 - Mantenimiento seguro, diagnóstico determinista, actualizador nativo, IA ligera adaptativa y telemetría térmica para Windows"
 build = "build.rs"
 
 [[bin]]

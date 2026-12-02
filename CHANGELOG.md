@@ -4,6 +4,17 @@ Todas las novedades relevantes de **Limpia Windows** se documentan en este archi
 
 ---
 
+## v1.3.3 — Release oficial (2026-12-02)
+
+### Correcciones y telemetría en vivo
+- **Temperaturas reales por módulo DIMM DDR4 en Intel PCH SMBus (`PawnIO`):**
+  - Las lecturas térmicas JEDEC JC-42.4 / TSE2004 ahora utilizan transferencias de bloque I2C de 2 bytes (`I2C_SMBUS_I2C_BLOCK_DATA`, estrictamente solo lectura, con fallback automático a `WORD_DATA`), corrigiendo el bug de lectura MMIO de 16 bits no alineada en `SmbusI801` que dejaba todos los módulos DDR4 congelados en `33 °C`.
+  - Aumentada la tolerancia del mutex SMBus (`Global\Access_SMBUS.HTP.Method`, `30 ms → 80 ms`) para convivir sin cortes con `HWiNFO64`, `iCUE` y `OpenRGB`.
+- **Frecuencia de muestreo restaurada a 1 segundo (`1000 ms` / `1 Hz`):**
+  - La telemetría en vivo visible (CPU, RAM, GPU, Disco y sensores térmicos) vuelve a muestrearse de forma sincronizada cada **1000 ms (1 Hz)** en lugar de 250 ms, reduciendo carga en segundo plano y estabilizando las lecturas; en modo minimizado/bandeja mantiene **2000 ms (0.5 Hz)**.
+
+---
+
 ## v1.3.2 — Release oficial (2026-12-02)
 
 ### Novedades principales

@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use crate::hardware::telemetry::reg_read_sz;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const MUTEX_TIMEOUT_MS: u32 = 30;
+const MUTEX_TIMEOUT_MS: u32 = 80;
 const MUTEX_SMBUS: &str = "Global\\Access_SMBUS.HTP.Method";
 const MUTEX_PCI: &str = "Global\\Access_PCI";
 
@@ -43,6 +43,7 @@ const AMD_SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
 const I2C_SMBUS_READ: u64 = 1;
 const I2C_SMBUS_BYTE_DATA: u64 = 2;
 const I2C_SMBUS_WORD_DATA: u64 = 3;
+const I2C_SMBUS_I2C_BLOCK_DATA: u64 = 8;
 
 pub const PAWNIO_RELEASES_URL: &str = "https://github.com/namazso/PawnIO.Setup/releases/latest";
 const PAWNIO_SETUP_HOST: &str = "github.com";
@@ -427,7 +428,6 @@ pub struct PawnIoThermalProvider {
     smbus_mod: Option<SmbusModule>,
     _lib: Option<PawnIoLibrary>,
     cpu_brand: String,
-    tick_counter: u64,
     last_ram_avg_c: Option<i32>,
     last_ram_dimms_c: Vec<i32>,
     available: bool,
@@ -449,7 +449,6 @@ impl PawnIoThermalProvider {
             smbus_mod: None,
             _lib: None,
             cpu_brand: cpu_brand.to_string(),
-            tick_counter: 0,
             last_ram_avg_c: None,
             last_ram_dimms_c: Vec::new(),
             available: false,
@@ -466,7 +465,6 @@ impl PawnIoThermalProvider {
         self._lib = None;
         self.last_ram_avg_c = None;
         self.last_ram_dimms_c = Vec::new();
-        self.tick_counter = 0;
         self.available = false;
 
         if is_pawnio_simulated_absent(simulate_absent) {
@@ -540,9 +538,9 @@ impl PawnIoThermalProvider {
         }
     }
 
-    /// Toma una muestra térmica:
-    /// - CPU en cada tick (MSR/SMN es instantáneo en microsegundos).
-    /// - RAM solo en los sensores validados a ~1 Hz (cada 4 ticks del hilo de 4 Hz) bajo mutex SMBus.
+    /// Toma una muestra térmica a 1 Hz (sincronizada con el bucle de telemetría de 1000 ms):
+    /// - CPU vía MSR/SMN.
+    /// - RAM solo en los sensores ya validados en modo solo lectura bajo mutex SMBus.
     pub fn sample(&mut self) -> PawnIoThermalSample {
         if !self.available {
             return PawnIoThermalSample::default();
@@ -563,21 +561,15 @@ impl PawnIoThermalProvider {
             CpuModule::None => (None, None),
         };
 
-        // Sondeo ligero RAM ~1 Hz (cada 4 ticks en bucle de 4 Hz; tick 0 lee de inmediato)
-        let should_poll_ram = self.tick_counter.is_multiple_of(4);
-        self.tick_counter = self.tick_counter.wrapping_add(1);
-
         let mut ram_temp_source = None;
         if let Some(sm) = &self.smbus_mod {
             if !sm.sensors.is_empty() {
                 ram_temp_source = Some(sm.source_name);
-                if should_poll_ram {
-                    if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
-                        self.last_ram_avg_c = avg;
-                        self.last_ram_dimms_c = dimms;
-                    }
-                    // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
+                if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
+                    self.last_ram_avg_c = avg;
+                    self.last_ram_dimms_c = dimms;
                 }
+                // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
             }
         }
 
@@ -659,6 +651,40 @@ fn smbus_read_word(handle: &PawnIoModuleHandle, addr: u8, reg: u8) -> Option<u16
     }
 }
 
+/// Extrae una palabra big-endian de 16 bits desde la respuesta de `I2C_SMBUS_I2C_BLOCK_DATA`
+/// (`out[0]` = longitud en bytes, `out[1]` = bytes empaquetados en orden de recepción: MSB en bits 0..8, LSB en bits 8..16).
+pub fn unpack_i2c_block_word_be(out: &[u64], returned: usize) -> Option<u16> {
+    if returned < 2 || out.len() < 2 || out[0] < 2 {
+        return None;
+    }
+    let msb = (out[1] & 0xFF) as u8;
+    let lsb = ((out[1] >> 8) & 0xFF) as u8;
+    Some(u16::from_be_bytes([msb, lsb]))
+}
+
+/// Lee un registro JEDEC de 16 bits (big-endian en el bus) de forma estrictamente solo lectura.
+///
+/// Prioriza `I2C_SMBUS_I2C_BLOCK_DATA` de 2 bytes (que lee `SMBBLKDAT` byte a byte) para evitar
+/// el bug de lectura MMIO de 16 bits no alineada en `SMBHSTDAT0` (`SMBMBAR + 5`) presente en
+/// `SmbusI801` en chipsets Intel PCH, donde `I2C_SMBUS_WORD_DATA` corrompe `SMBHSTDAT1` (LSB).
+/// Si el controlador no soporta bloque I2C (p. ej. algunos SMBus AMD), hace fallback automático a `WORD_DATA`.
+fn smbus_read_word_be(handle: &PawnIoModuleHandle, addr: u8, reg: u8) -> Option<u16> {
+    let block_input = [
+        u64::from(addr),
+        I2C_SMBUS_READ,
+        u64::from(reg),
+        I2C_SMBUS_I2C_BLOCK_DATA,
+        2,
+    ];
+    let mut block_out = [0u64; 5];
+    if let Some(n) = handle.execute(b"ioctl_smbus_xfer\0", &block_input, &mut block_out) {
+        if let Some(be) = unpack_i2c_block_word_be(&block_out, n) {
+            return Some(be);
+        }
+    }
+    smbus_read_word(handle, addr, reg).map(u16::swap_bytes)
+}
+
 /// Descubrimiento único, estrictamente solo lectura, de sensores térmicos DIMM:
 /// - DDR4 JEDEC TSE2004 / JC-42.4 (`0x18..=0x1F`)
 /// - DDR5 JEDEC SPD5118 (`0x50..=0x57`)
@@ -672,23 +698,20 @@ fn discover_ram_sensors_readonly(handle: &PawnIoModuleHandle) -> Vec<DiscoveredR
 
     // 1. DDR4 JEDEC TSOD / TSE2004 (0x18..=0x1F)
     for addr in 0x18u8..=0x1Fu8 {
-        let Some(cap_raw) = smbus_read_word(handle, addr, 0x00) else {
+        let Some(cap) = smbus_read_word_be(handle, addr, 0x00) else {
             continue;
         };
-        let Some(mfg_raw) = smbus_read_word(handle, addr, 0x06) else {
+        let Some(mfg) = smbus_read_word_be(handle, addr, 0x06) else {
             continue;
         };
-        let Some(dev_raw) = smbus_read_word(handle, addr, 0x07) else {
+        let Some(dev) = smbus_read_word_be(handle, addr, 0x07) else {
             continue;
         };
-        let cap = cap_raw.swap_bytes();
-        let mfg = mfg_raw.swap_bytes();
-        let dev = dev_raw.swap_bytes();
         if !looks_like_jc42_sensor(cap, mfg, dev) {
             continue;
         }
-        if let Some(temp_raw) = smbus_read_word(handle, addr, 0x05) {
-            if decode_jc42_temp_c(temp_raw).is_some() {
+        if let Some(temp_be) = smbus_read_word_be(handle, addr, 0x05) {
+            if decode_jc42_temp_be_c(temp_be).is_some() {
                 found.push(DiscoveredRamSensor {
                     address: addr,
                     kind: RamSensorKind::Ddr4Jc42,
@@ -735,8 +758,8 @@ fn poll_ram_sensors_readonly(
     let mut vals = Vec::with_capacity(sensors.len());
     for s in sensors {
         let reading = match s.kind {
-            RamSensorKind::Ddr4Jc42 => smbus_read_word(handle, s.address, 0x05)
-                .and_then(decode_jc42_temp_c),
+            RamSensorKind::Ddr4Jc42 => smbus_read_word_be(handle, s.address, 0x05)
+                .and_then(decode_jc42_temp_be_c),
             RamSensorKind::Ddr5Spd5118 => {
                 match (
                     smbus_read_byte(handle, s.address, 0x31),
@@ -828,10 +851,10 @@ pub fn looks_like_jc42_sensor(cap_be: u16, mfg_be: u16, dev_be: u16) -> bool {
     true
 }
 
-/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004.
-pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
-    let be = raw_smbus_word.swap_bytes();
-    let raw13 = be & 0x1FFF;
+/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004
+/// ya normalizado a orden big-endian (`MSB << 8 | LSB`).
+pub fn decode_jc42_temp_be_c(be_word: u16) -> Option<f32> {
+    let raw13 = be_word & 0x1FFF;
     let signed = if (raw13 & 0x1000) != 0 {
         (raw13 | 0xE000) as i16
     } else {
@@ -843,6 +866,13 @@ pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// Decodifica el registro `0x05` (Ambient Temperature) de DDR4 JEDEC JC-42.4 / TSE2004
+/// a partir de una palabra SMBus cruda en orden little-endian (`WORD_DATA`).
+#[cfg(test)]
+pub fn decode_jc42_temp_c(raw_smbus_word: u16) -> Option<f32> {
+    decode_jc42_temp_be_c(raw_smbus_word.swap_bytes())
 }
 
 /// Decodifica los registros `MR49` (`0x31`, LSB) y `MR50` (`0x32`, MSB) de DDR5 JEDEC SPD5118.
@@ -1220,6 +1250,39 @@ mod tests {
         let (avg, dimms) = compute_ram_temp_average(&[34.0, 38.0, 42.0, 200.0, 1.0]);
         assert_eq!(avg, Some(38));
         assert_eq!(dimms, vec![34, 38, 42]);
+    }
+
+    #[test]
+    fn i2c_block_word_unpack_decodes_intel_i801_ddr4_jc42_readings() {
+        // Lecturas reales capturadas vía I2C_SMBUS_I2C_BLOCK_DATA (2 bytes) en Intel I801 + 4x DDR4:
+        // byte 0 (MSB) en bits 0..8, byte 1 (LSB) en bits 8..16 de out[1]
+        let cases = [
+            ([2u64, 0x9CC2, 0, 0, 0], 0xC29Cu16, 41.75f32),
+            ([2u64, 0xACC2, 0, 0, 0], 0xC2ACu16, 42.75f32),
+            ([2u64, 0x90C2, 0, 0, 0], 0xC290u16, 41.00f32),
+        ];
+        for (out, expected_be, expected_c) in cases {
+            let be = unpack_i2c_block_word_be(&out, 2).expect("valid 2-byte I2C block must unpack");
+            assert_eq!(be, expected_be);
+            let temp = decode_jc42_temp_be_c(be).expect("valid JC-42.4 temp must decode");
+            assert!((temp - expected_c).abs() < 0.01);
+        }
+
+        // Identificación de fabricante/dispositivo STTS2004 (0x104A / 0x2201) y GT34TS04 (0x1C85 / 0x2221)
+        let st_mfg = unpack_i2c_block_word_be(&[2, 0x4A10], 2).unwrap();
+        let st_dev = unpack_i2c_block_word_be(&[2, 0x0122], 2).unwrap();
+        assert_eq!((st_mfg, st_dev), (0x104A, 0x2201));
+        assert!(looks_like_jc42_sensor(0x006F, st_mfg, st_dev));
+
+        let gt_mfg = unpack_i2c_block_word_be(&[2, 0x851C], 2).unwrap();
+        let gt_dev = unpack_i2c_block_word_be(&[2, 0x2122], 2).unwrap();
+        assert_eq!((gt_mfg, gt_dev), (0x1C85, 0x2221));
+        assert!(looks_like_jc42_sensor(0x00EF, gt_mfg, gt_dev));
+
+        // Buffers incompletos o con longitud < 2 deben devolverse como None (activando fallback)
+        assert_eq!(unpack_i2c_block_word_be(&[1, 0x9CC2], 2), None);
+        assert_eq!(unpack_i2c_block_word_be(&[2, 0x9CC2], 1), None);
+        assert_eq!(unpack_i2c_block_word_be(&[2], 2), None);
     }
 
     #[test]

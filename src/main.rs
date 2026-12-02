@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
 };
 
-pub const APP_VERSION: &str = "1.3.2";
+pub const APP_VERSION: &str = "1.3.3";
 pub const WINDOW_CLASS: &str = "LimpiaWindowsNativeD2DClass";
 pub const WINDOW_TITLE: &str = "Limpia Windows";
 pub const WM_APP_RESTORE_FROM_TRAY: u32 = WM_APP + 3;
