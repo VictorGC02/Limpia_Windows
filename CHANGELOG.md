@@ -4,6 +4,17 @@ Todas las novedades relevantes de **Limpia Windows** se documentan en este archi
 
 ---
 
+## v1.3.4 — Release oficial (2026-12-02)
+
+### Correcciones y mejoras directas
+- **Temperatura máxima de RAM con identificación del stick en base 1 (`DIMM 1..4`):**
+  - El recuadro de **RAM** muestra ahora la **temperatura más alta** registrada entre todos los módulos instalados junto al número exacto del stick más caliente (**`Temp. · DIMM 1`**, **`DIMM 2`**, **`DIMM 3`** o **`DIMM 4`**, siempre numerado desde 1 y sin `DIMM 0`).
+  - Numeración consistente en base 1 (`DIMM 1..4`, `D1..D4`) también en el panel desplegable de **Especificaciones** y en las alertas térmicas de RAM.
+- **Descarga directa del `.zip` portable sin abrir el navegador:**
+  - El botón principal de la ventana **«Actualización disponible»** (**`Descargar ZIP`**) descarga directamente el paquete portable oficial de GitHub Releases vía WinHTTP nativo a la carpeta **Descargas** con barra de progreso en vivo, validación de cabecera ZIP (`PK\x03\x04`) y apertura automática del Explorador seleccionando el archivo descargado (sin abrir el navegador).
+
+---
+
 ## v1.3.3 — Release oficial (2026-12-02)
 
 ### Correcciones y telemetría en vivo

@@ -70,6 +70,7 @@ pub struct PawnIoThermalSample {
     pub cpu_temp_c: Option<i32>,
     pub cpu_temp_source: Option<&'static str>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<&'static str>,
 }
@@ -429,6 +430,7 @@ pub struct PawnIoThermalProvider {
     _lib: Option<PawnIoLibrary>,
     cpu_brand: String,
     last_ram_avg_c: Option<i32>,
+    last_ram_max_dimm: Option<u8>,
     last_ram_dimms_c: Vec<i32>,
     available: bool,
 }
@@ -450,6 +452,7 @@ impl PawnIoThermalProvider {
             _lib: None,
             cpu_brand: cpu_brand.to_string(),
             last_ram_avg_c: None,
+            last_ram_max_dimm: None,
             last_ram_dimms_c: Vec::new(),
             available: false,
         };
@@ -464,6 +467,7 @@ impl PawnIoThermalProvider {
         self.smbus_mod = None;
         self._lib = None;
         self.last_ram_avg_c = None;
+        self.last_ram_max_dimm = None;
         self.last_ram_dimms_c = Vec::new();
         self.available = false;
 
@@ -565,8 +569,11 @@ impl PawnIoThermalProvider {
         if let Some(sm) = &self.smbus_mod {
             if !sm.sensors.is_empty() {
                 ram_temp_source = Some(sm.source_name);
-                if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
-                    self.last_ram_avg_c = avg;
+                if let Some((max_c, max_dimm, dimms)) =
+                    poll_ram_sensors_readonly(&sm.handle, &sm.sensors)
+                {
+                    self.last_ram_avg_c = max_c;
+                    self.last_ram_max_dimm = max_dimm;
                     self.last_ram_dimms_c = dimms;
                 }
                 // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
@@ -578,6 +585,7 @@ impl PawnIoThermalProvider {
             cpu_temp_c,
             cpu_temp_source,
             ram_temp_avg_c: self.last_ram_avg_c,
+            ram_temp_max_dimm: self.last_ram_max_dimm,
             ram_dimms_temp_c: self.last_ram_dimms_c.clone(),
             ram_temp_source: self.last_ram_avg_c.and(ram_temp_source),
         }
@@ -753,9 +761,9 @@ fn discover_ram_sensors_readonly(handle: &PawnIoModuleHandle) -> Vec<DiscoveredR
 fn poll_ram_sensors_readonly(
     handle: &PawnIoModuleHandle,
     sensors: &[DiscoveredRamSensor],
-) -> Option<(Option<i32>, Vec<i32>)> {
+) -> Option<(Option<i32>, Option<u8>, Vec<i32>)> {
     let _guard = NamedMutexGuard::try_acquire(MUTEX_SMBUS, MUTEX_TIMEOUT_MS)?;
-    let mut vals = Vec::with_capacity(sensors.len());
+    let mut slot_readings = Vec::with_capacity(sensors.len());
     for s in sensors {
         let reading = match s.kind {
             RamSensorKind::Ddr4Jc42 => smbus_read_word_be(handle, s.address, 0x05)
@@ -770,11 +778,9 @@ fn poll_ram_sensors_readonly(
                 }
             }
         };
-        if let Some(c) = reading {
-            vals.push(c);
-        }
+        slot_readings.push(reading);
     }
-    Some(compute_ram_temp_average(&vals))
+    Some(compute_ram_temp_max(&slot_readings))
 }
 
 // ============================================================================
@@ -891,8 +897,36 @@ pub fn decode_spd5118_temp_c(mr49_lsb: u8, mr50_msb: u8) -> Option<f32> {
     }
 }
 
+/// Filtra lecturas válidas de RAM (`5..=105 °C`) preservando la posición física por ranura y devuelve:
+/// - La temperatura máxima redondeada (`Option<i32>`),
+/// - El número de módulo en base 1 (`DIMM 1..=N`, jamás 0) que registra esa temperatura máxima,
+/// - El vector de lecturas redondeadas individuales por módulo válido.
+pub fn compute_ram_temp_max(slot_readings: &[Option<f32>]) -> (Option<i32>, Option<u8>, Vec<i32>) {
+    let mut best: Option<(f32, u8)> = None;
+    let mut per_dimm = Vec::with_capacity(slot_readings.len());
+    for (idx, opt) in slot_readings.iter().enumerate() {
+        let Some(c) = *opt else {
+            continue;
+        };
+        if !c.is_finite() || !(5.0..=105.0).contains(&c) {
+            continue;
+        }
+        let dimm_1based = (idx + 1).min(u8::MAX as usize) as u8;
+        per_dimm.push(c.round() as i32);
+        match best {
+            Some((best_c, _)) if c <= best_c => {}
+            _ => best = Some((c, dimm_1based)),
+        }
+    }
+    match best {
+        Some((max_c, dimm_1based)) => (Some(max_c.round() as i32), Some(dimm_1based), per_dimm),
+        None => (None, None, Vec::new()),
+    }
+}
+
 /// Filtra lecturas válidas de RAM (`5..=105 °C`) y calcula la media aritmética junto con los
 /// valores redondeados individuales por módulo DIMM.
+#[cfg(test)]
 pub fn compute_ram_temp_average(readings: &[f32]) -> (Option<i32>, Vec<i32>) {
     let valid: Vec<f32> = readings
         .iter()
@@ -1283,6 +1317,35 @@ mod tests {
         assert_eq!(unpack_i2c_block_word_be(&[1, 0x9CC2], 2), None);
         assert_eq!(unpack_i2c_block_word_be(&[2, 0x9CC2], 1), None);
         assert_eq!(unpack_i2c_block_word_be(&[2], 2), None);
+    }
+
+    #[test]
+    fn ram_max_temp_picks_hottest_stick_with_one_based_dimm_index() {
+        // 4 módulos (DIMM 1..4): DIMM 3 es el más caliente (45.25 -> 45 °C)
+        let (max_c, dimm, per) =
+            compute_ram_temp_max(&[Some(41.75), Some(42.75), Some(45.25), Some(41.00)]);
+        assert_eq!(max_c, Some(45));
+        assert_eq!(dimm, Some(3));
+        assert_eq!(per, vec![42, 43, 45, 41]);
+
+        // Empate exacto entre DIMM 2 y DIMM 3 -> gana el menor índice en base 1 (DIMM 2, nunca 0)
+        let (max_tie, dimm_tie, _) =
+            compute_ram_temp_max(&[Some(41.0), Some(44.5), Some(44.5), Some(40.0)]);
+        assert_eq!(max_tie, Some(45));
+        assert_eq!(dimm_tie, Some(2));
+
+        // Si un módulo falla o da outlier, preserva el índice real base 1 de los demás sticks
+        let (max_gap, dimm_gap, per_gap) =
+            compute_ram_temp_max(&[None, Some(200.0), Some(39.2), Some(46.1)]);
+        assert_eq!(max_gap, Some(46));
+        assert_eq!(dimm_gap, Some(4));
+        assert_eq!(per_gap, vec![39, 46]);
+
+        // Un solo stick -> DIMM 1 (nunca DIMM 0)
+        assert_eq!(compute_ram_temp_max(&[Some(38.4)]), (Some(38), Some(1), vec![38]));
+
+        // Sin lecturas válidas -> None
+        assert_eq!(compute_ram_temp_max(&[None, Some(f32::NAN), Some(1.0)]), (None, None, Vec::new()));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::changelog::{load_embedded_changelog, ChangelogDoc};
 use crate::core::adaptive::{predict_task_durations_from_disk, AdaptiveLiveContext};
-use crate::core::updater::{UpdateCheckResult, UpdateReleaseInfo};
+use crate::core::updater::{UpdateCheckResult, UpdateDownloadEvent, UpdateReleaseInfo};
 use crate::core::{LogLevel, Profile, WorkerEvent, TASK_KEYS};
 use crate::eta::ChronoFlowEtaEngine;
 use crate::hardware::{
@@ -226,6 +226,15 @@ pub enum UpdateCheckUiStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateDownloadStatus {
+    #[default]
+    Idle,
+    Downloading { downloaded: u64, total: u64 },
+    Completed(std::path::PathBuf),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollDrag {
     pub kind: ScrollKind,
@@ -353,6 +362,7 @@ pub struct VisualTelemetryDigest {
     pub gpu_pct: i16,
     pub cpu_temp: i16,
     pub ram_temp: i16,
+    pub ram_temp_max_dimm: u8,
     pub ram_dimms_hash: u32,
     pub gpu_temp: i16,
     pub ssd_temp: i16,
@@ -384,6 +394,7 @@ impl VisualTelemetryDigest {
             gpu_pct: t.gpu_usage_pct.map(|v| v.round() as i16).unwrap_or(-1),
             cpu_temp: t.cpu_temp_c.map(|v| v as i16).unwrap_or(-1),
             ram_temp: t.ram_temp_avg_c.map(|v| v as i16).unwrap_or(-1),
+            ram_temp_max_dimm: t.ram_temp_max_dimm.unwrap_or(0),
             ram_dimms_hash,
             gpu_temp: t.gpu_temp_c.map(|v| v as i16).unwrap_or(-1),
             ssd_temp: t.ssd_temp_c.map(|v| v as i16).unwrap_or(-1),
@@ -581,6 +592,7 @@ pub struct AppState {
     pub update_modal_open: bool,
     pub update_available: Option<UpdateReleaseInfo>,
     pub update_check_status: UpdateCheckUiStatus,
+    pub update_download_status: UpdateDownloadStatus,
     pub update_badge_pending: bool,
     pub pending_update_popup_on_restore: bool,
 
@@ -707,6 +719,7 @@ pub struct AppState {
     pub window_minimized: Option<Arc<AtomicBool>>,
     pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
     pub update_rx: Option<Receiver<UpdateCheckResult>>,
+    pub update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
 }
 
 impl AppState {
@@ -786,6 +799,7 @@ impl AppState {
             update_modal_open: false,
             update_available: None,
             update_check_status: UpdateCheckUiStatus::Idle,
+            update_download_status: UpdateDownloadStatus::Idle,
             update_badge_pending: false,
             pending_update_popup_on_restore: false,
             specs_tr: FlyoutTransition::default(),
@@ -893,6 +907,7 @@ impl AppState {
             window_minimized: None,
             pawnio_install_rx: None,
             update_rx: None,
+            update_download_rx: None,
         }
     }
 
@@ -1008,6 +1023,7 @@ impl AppState {
             cpu_temp_c: self.telemetry.cpu_temp_c,
             cpu_temp_source: self.telemetry.cpu_temp_source.map(str::to_string),
             ram_temp_avg_c: self.telemetry.ram_temp_avg_c,
+            ram_temp_max_dimm: self.telemetry.ram_temp_max_dimm,
             ram_dimms_temp_c: self.telemetry.ram_dimms_temp_c.clone(),
             ram_temp_source: self.telemetry.ram_temp_source.map(str::to_string),
             gpu_temp_c: self.telemetry.gpu_temp_c,
@@ -1069,9 +1085,16 @@ impl AppState {
                         .telemetry
                         .ram_dimms_temp_c
                         .iter()
-                        .map(|d| format!("{d}°C"))
+                        .enumerate()
+                        .map(|(i, d)| format!("D{}:{d}°", i + 1))
                         .collect();
-                    format!("{c} °C ({}) [{src}]", list.join("/"))
+                    if let Some(d_idx) = self.telemetry.ram_temp_max_dimm {
+                        format!("{c} °C (DIMM {d_idx} · {}) [{src}]", list.join(" "))
+                    } else {
+                        format!("{c} °C ({}) [{src}]", list.join(" "))
+                    }
+                } else if let Some(d_idx) = self.telemetry.ram_temp_max_dimm {
+                    format!("{c} °C (DIMM {d_idx}) [{src}]")
                 } else {
                     format!("{c} °C [{src}]")
                 };

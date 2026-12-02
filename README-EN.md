@@ -4,7 +4,7 @@
 
 **Ultra-lightweight, native 64-bit Windows 11 cleanup, maintenance & hardware monitoring tool built in Rust.**
 
-[![Release](https://img.shields.io/badge/Release-v1.3.3-10b981?style=flat-square)](https://github.com/VictorGC02/Limpia_Windows/releases)
+[![Release](https://img.shields.io/badge/Release-v1.3.4-10b981?style=flat-square)](https://github.com/VictorGC02/Limpia_Windows/releases)
 ![Platform](https://img.shields.io/badge/Windows_11-x64_Native-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Built with](https://img.shields.io/badge/Rust-Win32_%2F_Direct2D-DEA584?style=flat-square&logo=rust&logoColor=black)
 ![Portable](https://img.shields.io/badge/Portable-~1.5_MB_EXE-10b981?style=flat-square)
@@ -18,9 +18,9 @@
 </div>
 
 > [!NOTE]
-> **Official v1.3.3 Release for Windows 11 (x64).**
+> **Official v1.3.4 Release for Windows 11 (x64).**
 > - Want to preview any cleanup safely without deleting files? Enable **Simulation Mode (Dry-Run)** under Developer Options (`Ctrl + Shift + D`).
-> - Includes a built-in native update checker in **Options (`⚙`)**, steady **1 s (1 Hz)** live telemetry with accurate per-DIMM DDR4/DDR5 temperatures (via read-only PawnIO), and full Windows Update protection.
+> - Includes a built-in native updater with **direct ZIP download** (no browser needed) in **Options (`⚙`)**, steady **1 s (1 Hz)** live telemetry showing the hottest **DIMM 1..4** stick (via read-only PawnIO), and full Windows Update protection.
 > - Feedback or issue to report? Open a ticket in [Issues](https://github.com/VictorGC02/Limpia_Windows/issues).
 
 ## ✨ Highlights

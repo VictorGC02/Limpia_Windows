@@ -1,12 +1,16 @@
 use serde::Deserialize;
 use std::ffi::c_void;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
@@ -14,6 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use crate::APP_VERSION;
 
 pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/VictorGC02/Limpia_Windows/releases";
+pub const GITHUB_RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://github.com/VictorGC02/Limpia_Windows/releases/download/";
+const GITHUB_WEB_ORIGIN: &str = "https://github.com";
+const GITHUB_WEB_HOST: &str = "github.com";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_LATEST_PATH: &str = "/repos/VictorGC02/Limpia_Windows/releases/latest";
 
@@ -21,6 +29,9 @@ const GITHUB_API_LATEST_PATH: &str = "/repos/VictorGC02/Limpia_Windows/releases/
 pub const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
 /// Límite estricto de lectura HTTP (256 KB) para respuestas JSON de GitHub Releases.
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+/// Límite de seguridad para descarga directa del archivo portable ZIP (64 MB).
+const MAX_RELEASE_ZIP_BYTES: usize = 64 * 1024 * 1024;
+const MIN_RELEASE_ZIP_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -59,8 +70,18 @@ pub struct UpdateReleaseInfo {
     pub tag_name: String,
     pub name: String,
     pub html_url: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
     pub notes: String,
     pub simulated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateDownloadEvent {
+    Progress { downloaded: u64, total: u64 },
+    Completed(PathBuf),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +99,16 @@ pub struct UpdateCheckResult {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitHubReleasePayload {
     #[serde(default)]
     tag_name: String,
@@ -91,6 +122,8 @@ struct GitHubReleasePayload {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
 }
 
 /// Guard RAII estricto para handles WinHTTP (`HINTERNET`), liberados deterministamente en `Drop`.
@@ -126,6 +159,66 @@ pub fn is_valid_release_url(url: &str) -> bool {
     !trimmed
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+}
+
+/// Valida estrictamente que la URL de descarga directa apunta a un `.zip` dentro de
+/// `https://github.com/VictorGC02/Limpia_Windows/releases/download/`.
+pub fn is_valid_asset_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with(GITHUB_RELEASES_DOWNLOAD_PREFIX) {
+        return false;
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".zip") {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+}
+
+/// Valida que el nombre de archivo del asset `.zip` es un único segmento seguro sin separadores de ruta.
+pub fn sanitize_asset_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || !trimmed.to_ascii_lowercase().ends_with(".zip")
+    {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn select_portable_zip_asset(assets: &[GitHubReleaseAsset]) -> Option<(String, String, u64)> {
+    let mut fallback: Option<(String, String, u64)> = None;
+    for a in assets {
+        let Some(clean_name) = sanitize_asset_filename(&a.name) else {
+            continue;
+        };
+        let url = a.browser_download_url.trim();
+        if !is_valid_asset_download_url(url) {
+            continue;
+        }
+        let lower = clean_name.to_ascii_lowercase();
+        if lower.contains("limpiawindows") {
+            return Some((url.to_string(), clean_name, a.size));
+        }
+        if fallback.is_none() {
+            fallback = Some((url.to_string(), clean_name, a.size));
+        }
+    }
+    fallback
 }
 
 /// Decide si procede lanzar la comprobación automática al iniciar la aplicación.
@@ -210,11 +303,18 @@ pub fn evaluate_release_json(body: &str, current_version: &str) -> UpdateCheckOu
         payload.name.trim().to_string()
     };
     let notes = sanitize_release_notes(&payload.body);
+    let (download_url, asset_name, asset_size) = match select_portable_zip_asset(&payload.assets) {
+        Some((url, name, size)) => (Some(url), Some(name), size),
+        None => (None, None, 0),
+    };
     UpdateCheckOutcome::Available(UpdateReleaseInfo {
         version: remote_sv.canonical(),
         tag_name: payload.tag_name.trim().to_string(),
         name: title,
         html_url: payload.html_url.trim().to_string(),
+        download_url,
+        asset_name,
+        asset_size,
         notes,
         simulated: false,
     })
@@ -264,7 +364,8 @@ pub fn sanitize_release_notes(raw: &str) -> String {
     }
 }
 
-/// Abre la URL oficial de la release en el navegador predeterminado previa validación estricta de prefijo.
+/// Abre la URL oficial de la release en el navegador predeterminado previa validación estricta de prefijo
+/// (solo usado como fallback si la release no incluye un `.zip` descargable directamente).
 pub fn open_release_url_in_browser(url: &str) -> bool {
     if !is_valid_release_url(url) {
         return false;
@@ -284,6 +385,207 @@ pub fn open_release_url_in_browser(url: &str) -> bool {
     (res.0 as isize) > 32
 }
 
+/// Resuelve la carpeta de Descargas del usuario (`%USERPROFILE%\Downloads`), con fallback seguro a `fallback_dir`.
+pub fn resolve_downloads_dir(fallback_dir: &Path) -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let dl = PathBuf::from(profile).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+    }
+    fallback_dir.to_path_buf()
+}
+
+/// Abre el Explorador de Windows seleccionando directamente el archivo descargado (sin abrir navegador).
+pub fn reveal_file_in_explorer(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()
+        .is_ok()
+}
+
+/// Descarga directamente el `.zip` portable oficial de GitHub Releases vía WinHTTP nativo (siguiendo
+/// redirecciones HTTPS de GitHub CDN) sin abrir ningún navegador, verificando cabecera ZIP (`PK\x03\x04`)
+/// y escribiendo atómicamente vía archivo temporal `.part`.
+pub fn download_release_zip_direct<F>(
+    download_url: &str,
+    asset_name: &str,
+    expected_size: u64,
+    fallback_dir: &Path,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, u64),
+{
+    if !is_valid_asset_download_url(download_url) {
+        return Err("URL de descarga fuera del repositorio oficial".to_string());
+    }
+    let clean_name =
+        sanitize_asset_filename(asset_name).ok_or_else(|| "Nombre de asset inválido".to_string())?;
+    let rel_path = download_url
+        .trim()
+        .strip_prefix(GITHUB_WEB_ORIGIN)
+        .ok_or_else(|| "Prefijo de origen GitHub inválido".to_string())?;
+
+    let dest_dir = resolve_downloads_dir(fallback_dir);
+    let _ = fs::create_dir_all(&dest_dir);
+    let final_path = dest_dir.join(&clean_name);
+    let part_path = dest_dir.join(format!("{clean_name}.part"));
+    let _ = fs::remove_file(&part_path);
+
+    let ua_w: Vec<u16> = format!("LimpiaWindows/{APP_VERSION}\0")
+        .encode_utf16()
+        .collect();
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err("WinHttpOpen failed".to_string());
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 6000, 6000, 6000, 30_000);
+    }
+
+    let host_w: Vec<u16> = format!("{GITHUB_WEB_HOST}\0").encode_utf16().collect();
+    let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0) });
+    if conn.0.is_null() {
+        return Err("WinHttpConnect failed".to_string());
+    }
+
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let path_w: Vec<u16> = format!("{rel_path}\0").encode_utf16().collect();
+    let req = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if req.0.is_null() {
+        return Err("WinHttpOpenRequest failed".to_string());
+    }
+
+    unsafe {
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
+    }
+
+    let mut status_code = 0u32;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    let ok_status = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_status.is_err() || status_code != 200 {
+        return Err(format!("HTTP {status_code}"));
+    }
+
+    let mut content_len = 0u32;
+    let mut cl_size = std::mem::size_of::<u32>() as u32;
+    let total_expected = unsafe {
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut content_len as *mut u32 as *mut c_void),
+            &mut cl_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && content_len > 0
+        {
+            u64::from(content_len)
+        } else {
+            expected_size
+        }
+    };
+
+    let write_res: Result<usize, String> = (|| {
+        let mut file = fs::File::create(&part_path).map_err(|e| format!("File create: {e}"))?;
+        let mut buf = vec![0u8; 32_768];
+        let mut total_written = 0usize;
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+
+        on_progress(0, total_expected);
+        loop {
+            let mut avail = 0u32;
+            unsafe {
+                WinHttpQueryDataAvailable(req.0, &mut avail)
+                    .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            unsafe {
+                WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read)
+                    .map_err(|e| format!("WinHttpReadData: {e}"))?;
+            }
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read as usize];
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(slice.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
+                magic_len += take;
+            }
+            file.write_all(slice)
+                .map_err(|e| format!("File write: {e}"))?;
+            total_written += slice.len();
+            if total_written > MAX_RELEASE_ZIP_BYTES {
+                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
+            }
+            on_progress(total_written as u64, total_expected);
+        }
+        file.flush().map_err(|e| format!("File flush: {e}"))?;
+        if total_written < MIN_RELEASE_ZIP_BYTES {
+            return Err("El archivo descargado es demasiado pequeño".to_string());
+        }
+        if magic != *b"PK\x03\x04" {
+            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
+        }
+        Ok(total_written)
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&part_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("No se pudo guardar el ZIP final: {e}")
+    })?;
+    Ok(final_path)
+}
+
 /// Ejecuta la consulta HTTPS a GitHub Releases (o devuelve el payload simulado si `WCLEAN_SIMULATE_UPDATE` está activa).
 /// Diseñado para correr exclusivamente en un hilo secundario.
 pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
@@ -292,12 +594,16 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
         let sim_sv = SemVer::parse(&sim_ver);
         if let (Some(rem), Some(loc)) = (sim_sv, local_sv) {
             if rem > loc {
+                let ver_s = rem.canonical();
                 return UpdateCheckOutcome::Available(UpdateReleaseInfo {
-                    version: rem.canonical(),
-                    tag_name: format!("v{}", rem.canonical()),
-                    name: format!("Limpia Windows v{} (QA Simulation)", rem.canonical()),
-                    html_url: format!("{GITHUB_RELEASES_URL_PREFIX}/tag/v{}", rem.canonical()),
-                    notes: "• QA simulated release triggered via WCLEAN_SIMULATE_UPDATE.\n• Verifies native updater modal, scroll area, Skip version, and browser launch guard.\n• No real network request was required.".to_string(),
+                    version: ver_s.clone(),
+                    tag_name: format!("v{ver_s}"),
+                    name: format!("Limpia Windows v{ver_s} (QA Simulation)"),
+                    html_url: format!("{GITHUB_RELEASES_URL_PREFIX}/tag/v{ver_s}"),
+                    download_url: None,
+                    asset_name: Some(format!("LimpiaWindows-v{ver_s}-win64.zip")),
+                    asset_size: 0,
+                    notes: "• QA simulated release triggered via WCLEAN_SIMULATE_UPDATE.\n• Verifies native updater modal, scroll area, Skip version, and direct download flow.\n• No real network request was required.".to_string(),
                     simulated: true,
                 });
             }
@@ -529,6 +835,12 @@ mod tests {
             name: "Limpia Windows v1.4.0".to_string(),
             html_url: "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v1.4.0"
                 .to_string(),
+            download_url: Some(
+                "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip"
+                    .to_string(),
+            ),
+            asset_name: Some("LimpiaWindows-v1.4.0-win64.zip".to_string()),
+            asset_size: 800_000,
             notes: "• Mejoras".to_string(),
             simulated: false,
         };
@@ -540,5 +852,56 @@ mod tests {
         let mut sim_rel = rel.clone();
         sim_rel.simulated = true;
         assert!(should_show_update_popup(&sim_rel, "1.3.2", Some("9.9.9"), false));
+    }
+
+    #[test]
+    fn release_asset_direct_download_selection_and_validation_are_strict() {
+        let with_assets = r###"{
+            "tag_name": "v1.4.0",
+            "name": "Limpia Windows v1.4.0",
+            "html_url": "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v1.4.0",
+            "body": "- Direct download test",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/SHA256SUMS.txt",
+                    "size": 213
+                },
+                {
+                    "name": "LimpiaWindows-v1.4.0-win64.zip",
+                    "browser_download_url": "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip",
+                    "size": 795000
+                }
+            ]
+        }"###;
+        match evaluate_release_json(with_assets, "1.3.4") {
+            UpdateCheckOutcome::Available(info) => {
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some("https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip")
+                );
+                assert_eq!(info.asset_name.as_deref(), Some("LimpiaWindows-v1.4.0-win64.zip"));
+                assert_eq!(info.asset_size, 795_000);
+            }
+            other => panic!("Expected Available with direct zip asset, got {other:?}"),
+        }
+
+        assert!(is_valid_asset_download_url(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip"
+        ));
+        assert!(!is_valid_asset_download_url(
+            "https://evil.example/LimpiaWindows-v1.4.0-win64.zip"
+        ));
+        assert!(!is_valid_asset_download_url(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/SHA256SUMS.txt"
+        ));
+        assert_eq!(
+            sanitize_asset_filename("LimpiaWindows-v1.4.0-win64.zip").as_deref(),
+            Some("LimpiaWindows-v1.4.0-win64.zip")
+        );
+        assert_eq!(sanitize_asset_filename("..\\evil.zip"), None);
+        assert_eq!(sanitize_asset_filename("readme.txt"), None);
     }
 }

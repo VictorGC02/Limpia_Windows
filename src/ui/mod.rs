@@ -41,8 +41,9 @@ use crate::core::adaptive::{
     current_epoch_sec, record_health_refresh_snapshot, record_run_completion, AdaptiveLiveContext,
 };
 use crate::core::updater::{
-    check_latest_release, open_release_url_in_browser, should_run_auto_update_check,
-    should_show_update_popup, simulated_update_version, UpdateCheckOutcome, UpdateCheckResult,
+    check_latest_release, download_release_zip_direct, open_release_url_in_browser,
+    reveal_file_in_explorer, should_run_auto_update_check, should_show_update_popup,
+    simulated_update_version, UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
 };
 use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
@@ -69,7 +70,7 @@ use crate::ui::renderer::D2DRenderer;
 use crate::ui::state::{
     ActionFlyoutKind, AppState, HitId, HwProbeMode, HwProbeResult, PawnIoModalStatus,
     PendingAction, RunVisualState, ScrollDrag, ScrollKind, UpdateCheckUiStatus,
-    VisualTelemetryDigest,
+    UpdateDownloadStatus, VisualTelemetryDigest,
 };
 use crate::ui::theme::apply_dwm_window_theme;
 use crate::ui::tray::{
@@ -911,6 +912,7 @@ impl AppWindow {
                     );
                     self.state.update_check_status =
                         UpdateCheckUiStatus::Available(info.version.clone());
+                    self.state.update_download_status = UpdateDownloadStatus::Idle;
                     self.state.update_available = Some(info);
                     if should_open {
                         self.state.update_badge_pending = true;
@@ -945,6 +947,48 @@ impl AppWindow {
                     }
                 }
             }
+        }
+
+        // 0c. Descarga directa del ZIP de actualización (WinHTTP asíncrono sin navegador)
+        let mut dl_events = Vec::new();
+        let mut dl_disconnected = false;
+        if let Some(rx) = &self.state.update_download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => dl_events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dl_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in dl_events {
+            match ev {
+                UpdateDownloadEvent::Progress { downloaded, total } => {
+                    self.state.update_download_status =
+                        UpdateDownloadStatus::Downloading { downloaded, total };
+                    dirty = true;
+                }
+                UpdateDownloadEvent::Completed(path) => {
+                    self.state.update_download_rx = None;
+                    self.state.update_badge_pending = false;
+                    let _ = reveal_file_in_explorer(&path);
+                    self.state.update_download_status = UpdateDownloadStatus::Completed(path);
+                    self.recompute_layout();
+                    dirty = true;
+                }
+                UpdateDownloadEvent::Failed(err) => {
+                    self.state.update_download_rx = None;
+                    self.state.update_download_status = UpdateDownloadStatus::Failed(err);
+                    self.recompute_layout();
+                    dirty = true;
+                }
+            }
+        }
+        if dl_disconnected {
+            self.state.update_download_rx = None;
         }
 
         // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
@@ -1452,6 +1496,7 @@ impl AppWindow {
                 "ramUsedGb": self.state.telemetry.ram_used_gb,
                 "ramTotalGb": self.state.telemetry.ram_total_gb,
                 "ramTempAvgC": self.state.telemetry.ram_temp_avg_c,
+                "ramTempMaxDimm": self.state.telemetry.ram_temp_max_dimm,
                 "ramDimmsTempC": &self.state.telemetry.ram_dimms_temp_c,
                 "ramTempSource": self.state.telemetry.ram_temp_source,
                 "gpuUsagePct": self.state.telemetry.gpu_usage_pct,
@@ -1967,10 +2012,72 @@ impl AppWindow {
                 self.invalidate();
             }
             HitId::UpdateDownload => {
-                if let Some(rel) = &self.state.update_available {
-                    let _ = open_release_url_in_browser(&rel.html_url);
+                match &self.state.update_download_status {
+                    UpdateDownloadStatus::Downloading { .. } => {}
+                    UpdateDownloadStatus::Completed(path) => {
+                        let _ = reveal_file_in_explorer(path);
+                    }
+                    UpdateDownloadStatus::Idle | UpdateDownloadStatus::Failed(_) => {
+                        if let Some(rel) = self.state.update_available.clone() {
+                            if let (Some(dl_url), Some(asset_name)) =
+                                (rel.download_url.clone(), rel.asset_name.clone())
+                            {
+                                let expected_size = rel.asset_size;
+                                let fallback_dir = self
+                                    .state
+                                    .paths
+                                    .logs_dir
+                                    .parent()
+                                    .map(std::path::Path::to_path_buf)
+                                    .unwrap_or_else(|| self.state.paths.logs_dir.clone());
+                                let (tx, rx) = mpsc::channel();
+                                self.state.update_download_rx = Some(rx);
+                                self.state.update_download_status =
+                                    UpdateDownloadStatus::Downloading {
+                                        downloaded: 0,
+                                        total: expected_size,
+                                    };
+                                let hwnd_raw = self.hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let wake = || unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(hwnd_raw as *mut _),
+                                            WM_APP_WAKE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    };
+                                    let res = download_release_zip_direct(
+                                        &dl_url,
+                                        &asset_name,
+                                        expected_size,
+                                        &fallback_dir,
+                                        |downloaded, total| {
+                                            let _ = tx.send(UpdateDownloadEvent::Progress {
+                                                downloaded,
+                                                total,
+                                            });
+                                            wake();
+                                        },
+                                    );
+                                    match res {
+                                        Ok(path) => {
+                                            let _ = tx.send(UpdateDownloadEvent::Completed(path));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(UpdateDownloadEvent::Failed(e));
+                                        }
+                                    }
+                                    wake();
+                                });
+                            } else {
+                                // Fallback solo si la release no incluye asset .zip
+                                let _ = open_release_url_in_browser(&rel.html_url);
+                                self.state.update_modal_open = false;
+                            }
+                        }
+                    }
                 }
-                self.state.update_modal_open = false;
                 self.recompute_layout();
                 self.invalidate();
             }

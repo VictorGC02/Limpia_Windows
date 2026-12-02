@@ -1,13 +1,13 @@
-# Limpia Windows v1.3.3 — Código Fuente Completo
+# Limpia Windows v1.3.4 — Código Fuente Completo
 
-Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.3.3** (excluye binarios, módulos `.bin`, artefactos `dist/`, `target/` y logs locales).
+Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.3.4** (excluye binarios, módulos `.bin`, artefactos `dist/`, `target/` y logs locales).
 
 ## Índice (26 archivos)
 
 1. [`Cargo.toml`](#cargo-toml)
 2. [`build.rs`](#build-rs)
 3. [`scripts/release.ps1`](#scripts-release-ps1)
-4. [`src/Changelog-1.3.3.json`](#src-changelog-1-3-3-json)
+4. [`src/Changelog-1.3.4.json`](#src-changelog-1-3-4-json)
 5. [`src/changelog.rs`](#src-changelog-rs)
 6. [`src/core/adaptive.rs`](#src-core-adaptive-rs)
 7. [`src/core/cleaner.rs`](#src-core-cleaner-rs)
@@ -38,9 +38,9 @@ Documento consolidado con todo el código fuente oficial de **Limpia Windows v1.
 ````toml
 [package]
 name = "limpia-windows"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2021"
-description = "Limpia Windows 1.3.3 - Mantenimiento seguro, diagnóstico determinista, actualizador nativo, IA ligera adaptativa y telemetría térmica para Windows"
+description = "Limpia Windows 1.3.4 - Mantenimiento seguro, diagnóstico determinista, actualizador directo, IA ligera adaptativa y telemetría térmica para Windows"
 build = "build.rs"
 
 [[bin]]
@@ -105,7 +105,7 @@ strip = true
 use std::path::Path;
 
 fn main() {
-    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.3".to_string());
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.3.4".to_string());
     let ver_quad = format!("{pkg_ver}.0");
 
     println!("cargo:rerun-if-changed=assets/limpia-windows_icon.ico");
@@ -323,96 +323,78 @@ try {
 
 ---
 
-## `src/Changelog-1.3.3.json`
+## `src/Changelog-1.3.4.json`
 
 ````json
 {
-  "version": "1.3.3",
+  "version": "1.3.4",
   "date": "2026-12-02",
   "defaultLocale": "en",
-  "summary": "Official v1.3.3 hotfix fixing static DDR4 RAM temperatures on Intel SMBus controllers and restoring the balanced 1-second (1000 ms) live hardware telemetry cadence.",
+  "summary": "Official v1.3.4 hotfix showing the highest RAM temperature with its 1-based stick number (DIMM 1..4) and adding direct portable ZIP downloads inside the Update Available dialog without opening a browser.",
   "changes": [
     {
       "priority": 1,
       "category": "bugfix",
-      "title": "Accurate real-time DDR4 DIMM temperatures on Intel PCH SMBus",
-      "detail": "Switched JEDEC JC-42.4 / TSE2004 thermal reads to 2-byte I2C block transfers (read-only, with automatic fallback to word reads), resolving the Intel I801 unaligned MMIO byte-corruption bug that froze DIMM readings at 33 °C. Also increased SMBus mutex tolerance for smoother coexistence with HWiNFO64, iCUE, and OpenRGB."
+      "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
+      "detail": "The RAM card now reports the highest temperature across all detected modules alongside the exact 1-based stick index (DIMM 1, 2, 3, or 4 — never DIMM 0), with matching 1-based labels in expanded System Specs and thermal alerts."
     },
     {
       "priority": 2,
-      "category": "performance",
-      "title": "Restored 1-second (1000 ms) live telemetry polling cadence",
-      "detail": "Returned visible hardware monitoring (CPU, RAM, GPU, Disk, and thermal sensors) to a steady 1 Hz (1000 ms) cadence for calmer readouts and lower background overhead, while preserving 2000 ms polling when minimized to tray."
+      "category": "feature",
+      "title": "Direct portable ZIP download from the Update Available modal",
+      "detail": "Clicking Download ZIP fetches the official release archive straight into your Downloads folder with live progress and ZIP integrity checks, then opens File Explorer highlighting the downloaded file — no web browser needed."
     },
     {
       "priority": 3,
-      "category": "feature",
-      "title": "Native GitHub update checker with Update Available dialog",
-      "detail": "Checks official GitHub Releases asynchronously on startup (6-hour cooldown and toggle in Options) or on demand via Check for updates, showing release notes with Download on GitHub, Later, and Skip this version."
-    },
-    {
-      "priority": 4,
-      "category": "ui",
-      "title": "Refined hardware card order and side-by-side profile info",
-      "detail": "Places Disk directly beside Disk Health (CPU, RAM, GPU, Disk, Disk Health), renders the profile info card strictly beside the dropdown without overlap, and unifies all visible titles under Limpia Windows."
+      "category": "bugfix",
+      "title": "Accurate real-time DDR4 DIMM temperatures and 1-second polling cadence",
+      "detail": "Includes the Intel I801 2-byte I2C block read fix for DDR4 thermal sensors and steady 1-second (1000 ms) live hardware monitoring."
     }
   ],
   "locales": {
     "en": {
-      "summary": "Official v1.3.3 hotfix fixing static DDR4 RAM temperatures on Intel SMBus controllers and restoring the balanced 1-second (1000 ms) live hardware telemetry cadence.",
+      "summary": "Official v1.3.4 hotfix showing the highest RAM temperature with its 1-based stick number (DIMM 1..4) and adding direct portable ZIP downloads inside the Update Available dialog without opening a browser.",
       "changes": [
         {
           "priority": 1,
           "category": "bugfix",
-          "title": "Accurate real-time DDR4 DIMM temperatures on Intel PCH SMBus",
-          "detail": "Switched JEDEC JC-42.4 / TSE2004 thermal reads to 2-byte I2C block transfers (read-only, with automatic fallback to word reads), resolving the Intel I801 unaligned MMIO byte-corruption bug that froze DIMM readings at 33 °C. Also increased SMBus mutex tolerance for smoother coexistence with HWiNFO64, iCUE, and OpenRGB."
+          "title": "Hottest RAM stick displayed with 1-based DIMM numbering (DIMM 1..4)",
+          "detail": "The RAM card now reports the highest temperature across all detected modules alongside the exact 1-based stick index (DIMM 1, 2, 3, or 4 — never DIMM 0), with matching 1-based labels in expanded System Specs and thermal alerts."
         },
         {
           "priority": 2,
-          "category": "performance",
-          "title": "Restored 1-second (1000 ms) live telemetry polling cadence",
-          "detail": "Returned visible hardware monitoring (CPU, RAM, GPU, Disk, and thermal sensors) to a steady 1 Hz (1000 ms) cadence for calmer readouts and lower background overhead, while preserving 2000 ms polling when minimized to tray."
+          "category": "feature",
+          "title": "Direct portable ZIP download from the Update Available modal",
+          "detail": "Clicking Download ZIP fetches the official release archive straight into your Downloads folder with live progress and ZIP integrity checks, then opens File Explorer highlighting the downloaded file — no web browser needed."
         },
         {
           "priority": 3,
-          "category": "feature",
-          "title": "Native GitHub update checker with Update Available dialog",
-          "detail": "Checks official GitHub Releases asynchronously on startup (6-hour cooldown and toggle in Options) or on demand via Check for updates, showing release notes with Download on GitHub, Later, and Skip this version."
-        },
-        {
-          "priority": 4,
-          "category": "ui",
-          "title": "Refined hardware card order and side-by-side profile info",
-          "detail": "Places Disk directly beside Disk Health (CPU, RAM, GPU, Disk, Disk Health), renders the profile info card strictly beside the dropdown without overlap, and unifies all visible titles under Limpia Windows."
+          "category": "bugfix",
+          "title": "Accurate real-time DDR4 DIMM temperatures and 1-second polling cadence",
+          "detail": "Includes the Intel I801 2-byte I2C block read fix for DDR4 thermal sensors and steady 1-second (1000 ms) live hardware monitoring."
         }
       ]
     },
     "es": {
-      "summary": "Hotfix oficial v1.3.3 que corrige las temperaturas estáticas de RAM DDR4 en controladores SMBus de Intel y restaura la cadencia equilibrada de telemetría en vivo a 1 segundo (1000 ms).",
+      "summary": "Hotfix oficial v1.3.4 que muestra la temperatura máxima de RAM indicando el módulo exacto en base 1 (DIMM 1..4) y añade descarga directa del ZIP portable desde la ventana de actualización sin abrir el navegador.",
       "changes": [
         {
           "priority": 1,
           "category": "bugfix",
-          "title": "Temperaturas reales por DIMM DDR4 en Intel PCH SMBus",
-          "detail": "Las lecturas térmicas JEDEC JC-42.4 / TSE2004 ahora usan transferencias de bloque I2C de 2 bytes (estrictamente solo lectura, con fallback automático a lectura de palabra), corrigiendo el fallo de lectura MMIO no alineada de Intel I801 que dejaba los módulos congelados en 33 °C. Se amplió además la tolerancia del mutex SMBus para convivir sin cortes con HWiNFO64, iCUE y OpenRGB."
+          "title": "Temperatura máxima de RAM con número de módulo en base 1 (DIMM 1..4)",
+          "detail": "La tarjeta RAM muestra ahora la temperatura más alta entre todos los módulos detectados junto al stick exacto que la registra (DIMM 1, 2, 3 o 4, siempre desde 1 y sin DIMM 0), replicando la numeración en Especificaciones y alertas térmicas."
         },
         {
           "priority": 2,
-          "category": "performance",
-          "title": "Restaurada la frecuencia de muestreo de telemetría a 1 segundo (1000 ms)",
-          "detail": "La monitorización en vivo visible (CPU, RAM, GPU, Disco y sensores térmicos) vuelve a su cadencia estable de 1 Hz (1000 ms) para ofrecer lecturas más estables y menor carga en segundo plano, manteniendo 2000 ms minimizada en bandeja."
+          "category": "feature",
+          "title": "Descarga directa del ZIP portable sin abrir el navegador",
+          "detail": "Al pulsar Descargar ZIP en la ventana de actualización, el paquete oficial se descarga directamente en tu carpeta de Descargas con barra de progreso en vivo y validación de cabecera ZIP, abriendo el Explorador con el archivo seleccionado."
         },
         {
           "priority": 3,
-          "category": "feature",
-          "title": "Comprobador nativo de actualizaciones con ventana «Actualización disponible»",
-          "detail": "Consulta GitHub Releases de forma asíncrona al iniciar (enfriamiento de 6 horas y ajuste en Opciones) o manualmente desde Buscar actualizaciones, mostrando las notas de versión con Descargar en GitHub, Más tarde y Omitir esta versión."
-        },
-        {
-          "priority": 4,
-          "category": "ui",
-          "title": "Orden natural de sensores e información de perfil siempre al lado",
-          "detail": "Coloca Disco directamente junto a Salud del disco (CPU, RAM, GPU, Disco y Salud del disco), mantiene la tarjeta informativa de perfil siempre a la derecha del desplegable sin solapamientos y unifica todos los títulos bajo Limpia Windows."
+          "category": "bugfix",
+          "title": "Temperaturas reales DDR4 en Intel SMBus y muestreo estable a 1 segundo",
+          "detail": "Mantiene la corrección de lectura por bloque I2C de 2 bytes para sensores térmicos DDR4 y la frecuencia estable de telemetría en vivo a 1 segundo (1000 ms)."
         }
       ]
     }
@@ -430,7 +412,7 @@ use std::collections::HashMap;
 
 use crate::i18n::Language;
 
-pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.3.json");
+pub const LATEST_CHANGELOG_JSON: &str = include_str!("Changelog-1.3.4.json");
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChangelogEntry {
@@ -534,16 +516,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_embedded_changelog_133_json_in_en_es_and_fallback() {
+    fn parses_embedded_changelog_134_json_in_en_es_and_fallback() {
         let doc_en = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::En)
-            .expect("Changelog-1.3.3.json (en) must parse cleanly");
+            .expect("Changelog-1.3.4.json (en) must parse cleanly");
         let doc_es = parse_changelog_json_for_lang(LATEST_CHANGELOG_JSON, Language::Es)
-            .expect("Changelog-1.3.3.json (es) must parse cleanly");
+            .expect("Changelog-1.3.4.json (es) must parse cleanly");
         let doc_fb = parse_changelog_json_for_code(LATEST_CHANGELOG_JSON, "fr")
             .expect("Fallback to default locale must succeed");
 
-        assert_eq!(doc_en.version, "1.3.3");
-        assert_eq!(doc_es.version, "1.3.3");
+        assert_eq!(doc_en.version, "1.3.4");
+        assert_eq!(doc_es.version, "1.3.4");
         assert_eq!(doc_en.date, "2026-12-02");
         assert_ne!(doc_en.summary, doc_es.summary);
         assert_eq!(doc_fb.summary, doc_en.summary);
@@ -555,13 +537,14 @@ mod tests {
             "Changelog-1.3.0.json",
             "Changelog-1.3.1.json",
             "Changelog-1.3.2.json",
+            "Changelog-1.3.3.json",
         ] {
             let old_changelog = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("src")
                 .join(legacy);
             assert!(
                 !old_changelog.exists(),
-                "Previous {legacy} must be removed in v1.3.3"
+                "Previous {legacy} must be removed in v1.3.4"
             );
         }
 
@@ -7733,13 +7716,17 @@ mod tests {
 ````rust
 use serde::Deserialize;
 use std::ffi::c_void;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
@@ -7747,6 +7734,10 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use crate::APP_VERSION;
 
 pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/VictorGC02/Limpia_Windows/releases";
+pub const GITHUB_RELEASES_DOWNLOAD_PREFIX: &str =
+    "https://github.com/VictorGC02/Limpia_Windows/releases/download/";
+const GITHUB_WEB_ORIGIN: &str = "https://github.com";
+const GITHUB_WEB_HOST: &str = "github.com";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_LATEST_PATH: &str = "/repos/VictorGC02/Limpia_Windows/releases/latest";
 
@@ -7754,6 +7745,9 @@ const GITHUB_API_LATEST_PATH: &str = "/repos/VictorGC02/Limpia_Windows/releases/
 pub const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
 /// Límite estricto de lectura HTTP (256 KB) para respuestas JSON de GitHub Releases.
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+/// Límite de seguridad para descarga directa del archivo portable ZIP (64 MB).
+const MAX_RELEASE_ZIP_BYTES: usize = 64 * 1024 * 1024;
+const MIN_RELEASE_ZIP_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
@@ -7792,8 +7786,18 @@ pub struct UpdateReleaseInfo {
     pub tag_name: String,
     pub name: String,
     pub html_url: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
     pub notes: String,
     pub simulated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateDownloadEvent {
+    Progress { downloaded: u64, total: u64 },
+    Completed(PathBuf),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7811,6 +7815,16 @@ pub struct UpdateCheckResult {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitHubReleasePayload {
     #[serde(default)]
     tag_name: String,
@@ -7824,6 +7838,8 @@ struct GitHubReleasePayload {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
 }
 
 /// Guard RAII estricto para handles WinHTTP (`HINTERNET`), liberados deterministamente en `Drop`.
@@ -7859,6 +7875,66 @@ pub fn is_valid_release_url(url: &str) -> bool {
     !trimmed
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+}
+
+/// Valida estrictamente que la URL de descarga directa apunta a un `.zip` dentro de
+/// `https://github.com/VictorGC02/Limpia_Windows/releases/download/`.
+pub fn is_valid_asset_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with(GITHUB_RELEASES_DOWNLOAD_PREFIX) {
+        return false;
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".zip") {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    !trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+}
+
+/// Valida que el nombre de archivo del asset `.zip` es un único segmento seguro sin separadores de ruta.
+pub fn sanitize_asset_filename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || !trimmed.to_ascii_lowercase().ends_with(".zip")
+    {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn select_portable_zip_asset(assets: &[GitHubReleaseAsset]) -> Option<(String, String, u64)> {
+    let mut fallback: Option<(String, String, u64)> = None;
+    for a in assets {
+        let Some(clean_name) = sanitize_asset_filename(&a.name) else {
+            continue;
+        };
+        let url = a.browser_download_url.trim();
+        if !is_valid_asset_download_url(url) {
+            continue;
+        }
+        let lower = clean_name.to_ascii_lowercase();
+        if lower.contains("limpiawindows") {
+            return Some((url.to_string(), clean_name, a.size));
+        }
+        if fallback.is_none() {
+            fallback = Some((url.to_string(), clean_name, a.size));
+        }
+    }
+    fallback
 }
 
 /// Decide si procede lanzar la comprobación automática al iniciar la aplicación.
@@ -7943,11 +8019,18 @@ pub fn evaluate_release_json(body: &str, current_version: &str) -> UpdateCheckOu
         payload.name.trim().to_string()
     };
     let notes = sanitize_release_notes(&payload.body);
+    let (download_url, asset_name, asset_size) = match select_portable_zip_asset(&payload.assets) {
+        Some((url, name, size)) => (Some(url), Some(name), size),
+        None => (None, None, 0),
+    };
     UpdateCheckOutcome::Available(UpdateReleaseInfo {
         version: remote_sv.canonical(),
         tag_name: payload.tag_name.trim().to_string(),
         name: title,
         html_url: payload.html_url.trim().to_string(),
+        download_url,
+        asset_name,
+        asset_size,
         notes,
         simulated: false,
     })
@@ -7997,7 +8080,8 @@ pub fn sanitize_release_notes(raw: &str) -> String {
     }
 }
 
-/// Abre la URL oficial de la release en el navegador predeterminado previa validación estricta de prefijo.
+/// Abre la URL oficial de la release en el navegador predeterminado previa validación estricta de prefijo
+/// (solo usado como fallback si la release no incluye un `.zip` descargable directamente).
 pub fn open_release_url_in_browser(url: &str) -> bool {
     if !is_valid_release_url(url) {
         return false;
@@ -8017,6 +8101,207 @@ pub fn open_release_url_in_browser(url: &str) -> bool {
     (res.0 as isize) > 32
 }
 
+/// Resuelve la carpeta de Descargas del usuario (`%USERPROFILE%\Downloads`), con fallback seguro a `fallback_dir`.
+pub fn resolve_downloads_dir(fallback_dir: &Path) -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let dl = PathBuf::from(profile).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+    }
+    fallback_dir.to_path_buf()
+}
+
+/// Abre el Explorador de Windows seleccionando directamente el archivo descargado (sin abrir navegador).
+pub fn reveal_file_in_explorer(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()
+        .is_ok()
+}
+
+/// Descarga directamente el `.zip` portable oficial de GitHub Releases vía WinHTTP nativo (siguiendo
+/// redirecciones HTTPS de GitHub CDN) sin abrir ningún navegador, verificando cabecera ZIP (`PK\x03\x04`)
+/// y escribiendo atómicamente vía archivo temporal `.part`.
+pub fn download_release_zip_direct<F>(
+    download_url: &str,
+    asset_name: &str,
+    expected_size: u64,
+    fallback_dir: &Path,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, u64),
+{
+    if !is_valid_asset_download_url(download_url) {
+        return Err("URL de descarga fuera del repositorio oficial".to_string());
+    }
+    let clean_name =
+        sanitize_asset_filename(asset_name).ok_or_else(|| "Nombre de asset inválido".to_string())?;
+    let rel_path = download_url
+        .trim()
+        .strip_prefix(GITHUB_WEB_ORIGIN)
+        .ok_or_else(|| "Prefijo de origen GitHub inválido".to_string())?;
+
+    let dest_dir = resolve_downloads_dir(fallback_dir);
+    let _ = fs::create_dir_all(&dest_dir);
+    let final_path = dest_dir.join(&clean_name);
+    let part_path = dest_dir.join(format!("{clean_name}.part"));
+    let _ = fs::remove_file(&part_path);
+
+    let ua_w: Vec<u16> = format!("LimpiaWindows/{APP_VERSION}\0")
+        .encode_utf16()
+        .collect();
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err("WinHttpOpen failed".to_string());
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 6000, 6000, 6000, 30_000);
+    }
+
+    let host_w: Vec<u16> = format!("{GITHUB_WEB_HOST}\0").encode_utf16().collect();
+    let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0) });
+    if conn.0.is_null() {
+        return Err("WinHttpConnect failed".to_string());
+    }
+
+    let verb_w: Vec<u16> = "GET\0".encode_utf16().collect();
+    let path_w: Vec<u16> = format!("{rel_path}\0").encode_utf16().collect();
+    let req = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if req.0.is_null() {
+        return Err("WinHttpOpenRequest failed".to_string());
+    }
+
+    unsafe {
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest: {e}"))?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse: {e}"))?;
+    }
+
+    let mut status_code = 0u32;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    let ok_status = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_status.is_err() || status_code != 200 {
+        return Err(format!("HTTP {status_code}"));
+    }
+
+    let mut content_len = 0u32;
+    let mut cl_size = std::mem::size_of::<u32>() as u32;
+    let total_expected = unsafe {
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut content_len as *mut u32 as *mut c_void),
+            &mut cl_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            && content_len > 0
+        {
+            u64::from(content_len)
+        } else {
+            expected_size
+        }
+    };
+
+    let write_res: Result<usize, String> = (|| {
+        let mut file = fs::File::create(&part_path).map_err(|e| format!("File create: {e}"))?;
+        let mut buf = vec![0u8; 32_768];
+        let mut total_written = 0usize;
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+
+        on_progress(0, total_expected);
+        loop {
+            let mut avail = 0u32;
+            unsafe {
+                WinHttpQueryDataAvailable(req.0, &mut avail)
+                    .map_err(|e| format!("WinHttpQueryDataAvailable: {e}"))?;
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            unsafe {
+                WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read)
+                    .map_err(|e| format!("WinHttpReadData: {e}"))?;
+            }
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read as usize];
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(slice.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&slice[..take]);
+                magic_len += take;
+            }
+            file.write_all(slice)
+                .map_err(|e| format!("File write: {e}"))?;
+            total_written += slice.len();
+            if total_written > MAX_RELEASE_ZIP_BYTES {
+                return Err("El paquete excede el límite de seguridad de 64 MB".to_string());
+            }
+            on_progress(total_written as u64, total_expected);
+        }
+        file.flush().map_err(|e| format!("File flush: {e}"))?;
+        if total_written < MIN_RELEASE_ZIP_BYTES {
+            return Err("El archivo descargado es demasiado pequeño".to_string());
+        }
+        if magic != *b"PK\x03\x04" {
+            return Err("El archivo descargado no tiene cabecera ZIP válida".to_string());
+        }
+        Ok(total_written)
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    if final_path.exists() {
+        let _ = fs::remove_file(&final_path);
+    }
+    fs::rename(&part_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("No se pudo guardar el ZIP final: {e}")
+    })?;
+    Ok(final_path)
+}
+
 /// Ejecuta la consulta HTTPS a GitHub Releases (o devuelve el payload simulado si `WCLEAN_SIMULATE_UPDATE` está activa).
 /// Diseñado para correr exclusivamente en un hilo secundario.
 pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
@@ -8025,12 +8310,16 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckOutcome {
         let sim_sv = SemVer::parse(&sim_ver);
         if let (Some(rem), Some(loc)) = (sim_sv, local_sv) {
             if rem > loc {
+                let ver_s = rem.canonical();
                 return UpdateCheckOutcome::Available(UpdateReleaseInfo {
-                    version: rem.canonical(),
-                    tag_name: format!("v{}", rem.canonical()),
-                    name: format!("Limpia Windows v{} (QA Simulation)", rem.canonical()),
-                    html_url: format!("{GITHUB_RELEASES_URL_PREFIX}/tag/v{}", rem.canonical()),
-                    notes: "• QA simulated release triggered via WCLEAN_SIMULATE_UPDATE.\n• Verifies native updater modal, scroll area, Skip version, and browser launch guard.\n• No real network request was required.".to_string(),
+                    version: ver_s.clone(),
+                    tag_name: format!("v{ver_s}"),
+                    name: format!("Limpia Windows v{ver_s} (QA Simulation)"),
+                    html_url: format!("{GITHUB_RELEASES_URL_PREFIX}/tag/v{ver_s}"),
+                    download_url: None,
+                    asset_name: Some(format!("LimpiaWindows-v{ver_s}-win64.zip")),
+                    asset_size: 0,
+                    notes: "• QA simulated release triggered via WCLEAN_SIMULATE_UPDATE.\n• Verifies native updater modal, scroll area, Skip version, and direct download flow.\n• No real network request was required.".to_string(),
                     simulated: true,
                 });
             }
@@ -8262,6 +8551,12 @@ mod tests {
             name: "Limpia Windows v1.4.0".to_string(),
             html_url: "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v1.4.0"
                 .to_string(),
+            download_url: Some(
+                "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip"
+                    .to_string(),
+            ),
+            asset_name: Some("LimpiaWindows-v1.4.0-win64.zip".to_string()),
+            asset_size: 800_000,
             notes: "• Mejoras".to_string(),
             simulated: false,
         };
@@ -8273,6 +8568,57 @@ mod tests {
         let mut sim_rel = rel.clone();
         sim_rel.simulated = true;
         assert!(should_show_update_popup(&sim_rel, "1.3.2", Some("9.9.9"), false));
+    }
+
+    #[test]
+    fn release_asset_direct_download_selection_and_validation_are_strict() {
+        let with_assets = r###"{
+            "tag_name": "v1.4.0",
+            "name": "Limpia Windows v1.4.0",
+            "html_url": "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v1.4.0",
+            "body": "- Direct download test",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/SHA256SUMS.txt",
+                    "size": 213
+                },
+                {
+                    "name": "LimpiaWindows-v1.4.0-win64.zip",
+                    "browser_download_url": "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip",
+                    "size": 795000
+                }
+            ]
+        }"###;
+        match evaluate_release_json(with_assets, "1.3.4") {
+            UpdateCheckOutcome::Available(info) => {
+                assert_eq!(
+                    info.download_url.as_deref(),
+                    Some("https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip")
+                );
+                assert_eq!(info.asset_name.as_deref(), Some("LimpiaWindows-v1.4.0-win64.zip"));
+                assert_eq!(info.asset_size, 795_000);
+            }
+            other => panic!("Expected Available with direct zip asset, got {other:?}"),
+        }
+
+        assert!(is_valid_asset_download_url(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/LimpiaWindows-v1.4.0-win64.zip"
+        ));
+        assert!(!is_valid_asset_download_url(
+            "https://evil.example/LimpiaWindows-v1.4.0-win64.zip"
+        ));
+        assert!(!is_valid_asset_download_url(
+            "https://github.com/VictorGC02/Limpia_Windows/releases/download/v1.4.0/SHA256SUMS.txt"
+        ));
+        assert_eq!(
+            sanitize_asset_filename("LimpiaWindows-v1.4.0-win64.zip").as_deref(),
+            Some("LimpiaWindows-v1.4.0-win64.zip")
+        );
+        assert_eq!(sanitize_asset_filename("..\\evil.zip"), None);
+        assert_eq!(sanitize_asset_filename("readme.txt"), None);
     }
 }
 ````
@@ -10298,6 +10644,7 @@ pub struct PawnIoThermalSample {
     pub cpu_temp_c: Option<i32>,
     pub cpu_temp_source: Option<&'static str>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<&'static str>,
 }
@@ -10657,6 +11004,7 @@ pub struct PawnIoThermalProvider {
     _lib: Option<PawnIoLibrary>,
     cpu_brand: String,
     last_ram_avg_c: Option<i32>,
+    last_ram_max_dimm: Option<u8>,
     last_ram_dimms_c: Vec<i32>,
     available: bool,
 }
@@ -10678,6 +11026,7 @@ impl PawnIoThermalProvider {
             _lib: None,
             cpu_brand: cpu_brand.to_string(),
             last_ram_avg_c: None,
+            last_ram_max_dimm: None,
             last_ram_dimms_c: Vec::new(),
             available: false,
         };
@@ -10692,6 +11041,7 @@ impl PawnIoThermalProvider {
         self.smbus_mod = None;
         self._lib = None;
         self.last_ram_avg_c = None;
+        self.last_ram_max_dimm = None;
         self.last_ram_dimms_c = Vec::new();
         self.available = false;
 
@@ -10793,8 +11143,11 @@ impl PawnIoThermalProvider {
         if let Some(sm) = &self.smbus_mod {
             if !sm.sensors.is_empty() {
                 ram_temp_source = Some(sm.source_name);
-                if let Some((avg, dimms)) = poll_ram_sensors_readonly(&sm.handle, &sm.sensors) {
-                    self.last_ram_avg_c = avg;
+                if let Some((max_c, max_dimm, dimms)) =
+                    poll_ram_sensors_readonly(&sm.handle, &sm.sensors)
+                {
+                    self.last_ram_avg_c = max_c;
+                    self.last_ram_max_dimm = max_dimm;
                     self.last_ram_dimms_c = dimms;
                 }
                 // Si el mutex estaba ocupado (`None`), conservamos la última lectura válida
@@ -10806,6 +11159,7 @@ impl PawnIoThermalProvider {
             cpu_temp_c,
             cpu_temp_source,
             ram_temp_avg_c: self.last_ram_avg_c,
+            ram_temp_max_dimm: self.last_ram_max_dimm,
             ram_dimms_temp_c: self.last_ram_dimms_c.clone(),
             ram_temp_source: self.last_ram_avg_c.and(ram_temp_source),
         }
@@ -10981,9 +11335,9 @@ fn discover_ram_sensors_readonly(handle: &PawnIoModuleHandle) -> Vec<DiscoveredR
 fn poll_ram_sensors_readonly(
     handle: &PawnIoModuleHandle,
     sensors: &[DiscoveredRamSensor],
-) -> Option<(Option<i32>, Vec<i32>)> {
+) -> Option<(Option<i32>, Option<u8>, Vec<i32>)> {
     let _guard = NamedMutexGuard::try_acquire(MUTEX_SMBUS, MUTEX_TIMEOUT_MS)?;
-    let mut vals = Vec::with_capacity(sensors.len());
+    let mut slot_readings = Vec::with_capacity(sensors.len());
     for s in sensors {
         let reading = match s.kind {
             RamSensorKind::Ddr4Jc42 => smbus_read_word_be(handle, s.address, 0x05)
@@ -10998,11 +11352,9 @@ fn poll_ram_sensors_readonly(
                 }
             }
         };
-        if let Some(c) = reading {
-            vals.push(c);
-        }
+        slot_readings.push(reading);
     }
-    Some(compute_ram_temp_average(&vals))
+    Some(compute_ram_temp_max(&slot_readings))
 }
 
 // ============================================================================
@@ -11119,8 +11471,36 @@ pub fn decode_spd5118_temp_c(mr49_lsb: u8, mr50_msb: u8) -> Option<f32> {
     }
 }
 
+/// Filtra lecturas válidas de RAM (`5..=105 °C`) preservando la posición física por ranura y devuelve:
+/// - La temperatura máxima redondeada (`Option<i32>`),
+/// - El número de módulo en base 1 (`DIMM 1..=N`, jamás 0) que registra esa temperatura máxima,
+/// - El vector de lecturas redondeadas individuales por módulo válido.
+pub fn compute_ram_temp_max(slot_readings: &[Option<f32>]) -> (Option<i32>, Option<u8>, Vec<i32>) {
+    let mut best: Option<(f32, u8)> = None;
+    let mut per_dimm = Vec::with_capacity(slot_readings.len());
+    for (idx, opt) in slot_readings.iter().enumerate() {
+        let Some(c) = *opt else {
+            continue;
+        };
+        if !c.is_finite() || !(5.0..=105.0).contains(&c) {
+            continue;
+        }
+        let dimm_1based = (idx + 1).min(u8::MAX as usize) as u8;
+        per_dimm.push(c.round() as i32);
+        match best {
+            Some((best_c, _)) if c <= best_c => {}
+            _ => best = Some((c, dimm_1based)),
+        }
+    }
+    match best {
+        Some((max_c, dimm_1based)) => (Some(max_c.round() as i32), Some(dimm_1based), per_dimm),
+        None => (None, None, Vec::new()),
+    }
+}
+
 /// Filtra lecturas válidas de RAM (`5..=105 °C`) y calcula la media aritmética junto con los
 /// valores redondeados individuales por módulo DIMM.
+#[cfg(test)]
 pub fn compute_ram_temp_average(readings: &[f32]) -> (Option<i32>, Vec<i32>) {
     let valid: Vec<f32> = readings
         .iter()
@@ -11514,6 +11894,35 @@ mod tests {
     }
 
     #[test]
+    fn ram_max_temp_picks_hottest_stick_with_one_based_dimm_index() {
+        // 4 módulos (DIMM 1..4): DIMM 3 es el más caliente (45.25 -> 45 °C)
+        let (max_c, dimm, per) =
+            compute_ram_temp_max(&[Some(41.75), Some(42.75), Some(45.25), Some(41.00)]);
+        assert_eq!(max_c, Some(45));
+        assert_eq!(dimm, Some(3));
+        assert_eq!(per, vec![42, 43, 45, 41]);
+
+        // Empate exacto entre DIMM 2 y DIMM 3 -> gana el menor índice en base 1 (DIMM 2, nunca 0)
+        let (max_tie, dimm_tie, _) =
+            compute_ram_temp_max(&[Some(41.0), Some(44.5), Some(44.5), Some(40.0)]);
+        assert_eq!(max_tie, Some(45));
+        assert_eq!(dimm_tie, Some(2));
+
+        // Si un módulo falla o da outlier, preserva el índice real base 1 de los demás sticks
+        let (max_gap, dimm_gap, per_gap) =
+            compute_ram_temp_max(&[None, Some(200.0), Some(39.2), Some(46.1)]);
+        assert_eq!(max_gap, Some(46));
+        assert_eq!(dimm_gap, Some(4));
+        assert_eq!(per_gap, vec![39, 46]);
+
+        // Un solo stick -> DIMM 1 (nunca DIMM 0)
+        assert_eq!(compute_ram_temp_max(&[Some(38.4)]), (Some(38), Some(1), vec![38]));
+
+        // Sin lecturas válidas -> None
+        assert_eq!(compute_ram_temp_max(&[None, Some(f32::NAN), Some(1.0)]), (None, None, Vec::new()));
+    }
+
+    #[test]
     fn pawnio_prompt_policy_is_deterministic() {
         // Sin PawnIO y no descartado -> mostrar diálogo
         assert!(should_show_pawnio_prompt(false, false));
@@ -11674,6 +12083,7 @@ pub struct SpecsThermalContext {
     pub cpu_temp_c: Option<i32>,
     pub cpu_temp_source: Option<String>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<String>,
     pub gpu_temp_c: Option<i32>,
@@ -11691,6 +12101,7 @@ pub struct LiveTelemetry {
     pub ram_total_gb: f64,
     pub ram_pct: Option<f32>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<&'static str>,
     pub disk_active_pct: Option<f32>,
@@ -12244,6 +12655,7 @@ impl TelemetrySampler {
             ram_total_gb,
             ram_pct,
             ram_temp_avg_c: pawn.ram_temp_avg_c,
+            ram_temp_max_dimm: pawn.ram_temp_max_dimm,
             ram_dimms_temp_c: pawn.ram_dimms_temp_c,
             ram_temp_source: pawn.ram_temp_source,
             disk_active_pct,
@@ -12962,6 +13374,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut cpu_line,
         thermal.cpu_temp_c,
+        None,
         thermal.cpu_temp_source.as_deref(),
         &[],
         s.nd,
@@ -12973,6 +13386,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut gpu_line,
         thermal.gpu_temp_c,
+        None,
         thermal.gpu_temp_source.as_deref(),
         &[],
         s.nd,
@@ -13002,6 +13416,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut ram_mobo_line,
         thermal.ram_temp_avg_c,
+        thermal.ram_temp_max_dimm,
         thermal.ram_temp_source.as_deref(),
         &thermal.ram_dimms_temp_c,
         s.nd,
@@ -13091,6 +13506,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.cpu_line,
         thermal.cpu_temp_c,
+        None,
         thermal.cpu_temp_source.as_deref(),
         &[],
         nd,
@@ -13098,6 +13514,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.gpu_line,
         thermal.gpu_temp_c,
+        None,
         thermal.gpu_temp_source.as_deref(),
         &[],
         nd,
@@ -13105,6 +13522,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.ram_mobo_line,
         thermal.ram_temp_avg_c,
+        thermal.ram_temp_max_dimm,
         thermal.ram_temp_source.as_deref(),
         &thermal.ram_dimms_temp_c,
         nd,
@@ -13114,19 +13532,21 @@ pub fn refresh_specs_thermal_lines(
 fn replace_thermal_suffix(
     line: &mut String,
     temp_c: Option<i32>,
+    max_dimm_1based: Option<u8>,
     source: Option<&str>,
     dimms: &[i32],
     nd_label: &str,
 ) {
     if let Some(idx) = line.find(" | Temp:") {
         line.truncate(idx);
-        append_thermal_suffix(line, temp_c, source, dimms, nd_label);
+        append_thermal_suffix(line, temp_c, max_dimm_1based, source, dimms, nd_label);
     }
 }
 
 fn append_thermal_suffix(
     line: &mut String,
     temp_c: Option<i32>,
+    max_dimm_1based: Option<u8>,
     source: Option<&str>,
     dimms: &[i32],
     nd_label: &str,
@@ -13134,17 +13554,34 @@ fn append_thermal_suffix(
     match (temp_c, source) {
         (Some(c), Some(src)) => {
             if dimms.len() > 1 {
-                let list: Vec<String> = dimms.iter().map(|d| format!("{d}°C")).collect();
-                line.push_str(&format!(
-                    " | Temp: {c} °C ({}) [{src}]",
-                    list.join("/")
-                ));
+                let list: Vec<String> = dimms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| format!("D{}:{d}°", i + 1))
+                    .collect();
+                if let Some(d_idx) = max_dimm_1based {
+                    line.push_str(&format!(
+                        " | Temp: {c} °C (DIMM {d_idx} · {}) [{src}]",
+                        list.join(" ")
+                    ));
+                } else {
+                    line.push_str(&format!(
+                        " | Temp: {c} °C ({}) [{src}]",
+                        list.join(" ")
+                    ));
+                }
+            } else if let Some(d_idx) = max_dimm_1based {
+                line.push_str(&format!(" | Temp: {c} °C (DIMM {d_idx}) [{src}]"));
             } else {
                 line.push_str(&format!(" | Temp: {c} °C [{src}]"));
             }
         }
         (Some(c), None) => {
-            line.push_str(&format!(" | Temp: {c} °C"));
+            if let Some(d_idx) = max_dimm_1based {
+                line.push_str(&format!(" | Temp: {c} °C (DIMM {d_idx})"));
+            } else {
+                line.push_str(&format!(" | Temp: {c} °C"));
+            }
         }
         (None, _) => {
             line.push_str(&format!(" | Temp: {nd_label}"));
@@ -14510,6 +14947,11 @@ pub struct Strings {
     pub update_modal_notes_hdr: &'static str,
     pub update_modal_no_notes: &'static str,
     pub update_modal_download: &'static str,
+    pub update_modal_downloading: &'static str,
+    pub update_modal_open_folder: &'static str,
+    pub update_modal_retry_download: &'static str,
+    pub update_modal_downloaded_prefix: &'static str,
+    pub update_modal_download_failed: &'static str,
     pub update_modal_later: &'static str,
     pub update_modal_skip: &'static str,
     // Modal Novedades
@@ -14683,8 +15125,13 @@ const STRINGS_ES: Strings = Strings {
     opt_hide_devtools: "Ocultar opciones dev",
     update_modal_title: "Actualización disponible",
     update_modal_notes_hdr: "Novedades de esta versión",
-    update_modal_no_notes: "Hay una nueva versión oficial lista para descargar en GitHub Releases.",
-    update_modal_download: "Descargar en GitHub",
+    update_modal_no_notes: "Hay una nueva versión oficial lista para descargar directamente.",
+    update_modal_download: "Descargar ZIP",
+    update_modal_downloading: "Descargando...",
+    update_modal_open_folder: "Abrir carpeta",
+    update_modal_retry_download: "Reintentar",
+    update_modal_downloaded_prefix: "Descargado:",
+    update_modal_download_failed: "Error en la descarga directa",
     update_modal_later: "Más tarde",
     update_modal_skip: "Omitir esta versión",
     changelog_modal_prefix: "Novedades · v",
@@ -14852,8 +15299,13 @@ const STRINGS_EN: Strings = Strings {
     opt_hide_devtools: "Hide Dev Options",
     update_modal_title: "Update available",
     update_modal_notes_hdr: "Release highlights",
-    update_modal_no_notes: "A new official release is ready to download from GitHub Releases.",
-    update_modal_download: "Download on GitHub",
+    update_modal_no_notes: "A new official release is ready for direct download.",
+    update_modal_download: "Download ZIP",
+    update_modal_downloading: "Downloading...",
+    update_modal_open_folder: "Open folder",
+    update_modal_retry_download: "Retry",
+    update_modal_downloaded_prefix: "Downloaded:",
+    update_modal_download_failed: "Direct download failed",
     update_modal_later: "Later",
     update_modal_skip: "Skip this version",
     changelog_modal_prefix: "What's new · v",
@@ -16401,7 +16853,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_APP,
 };
 
-pub const APP_VERSION: &str = "1.3.3";
+pub const APP_VERSION: &str = "1.3.4";
 pub const WINDOW_CLASS: &str = "LimpiaWindowsNativeD2DClass";
 pub const WINDOW_TITLE: &str = "Limpia Windows";
 pub const WM_APP_RESTORE_FROM_TRAY: u32 = WM_APP + 3;
@@ -19831,7 +20283,15 @@ impl Layout {
             l.update_close = RectF::new(ux + uw - 44.0, uy + 14.0, 28.0, 28.0);
 
             let vp_y = uy + 110.0;
-            let vp_h = (uh - 182.0).max(96.0);
+            let status_reserve = if matches!(
+                state.update_download_status,
+                crate::ui::state::UpdateDownloadStatus::Idle
+            ) {
+                182.0
+            } else {
+                210.0
+            };
+            let vp_h = (uh - status_reserve).max(96.0);
             l.update_notes_viewport = RectF::new(ux + 22.0, vp_y, uw - 44.0, vp_h);
             l.update_scrollbar_track = RectF::new(
                 l.update_notes_viewport.right() - 10.0,
@@ -20290,6 +20750,12 @@ mod tests {
             tag_name: "v9.9.9".to_string(),
             name: "Limpia Windows v9.9.9".to_string(),
             html_url: "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v9.9.9".to_string(),
+            download_url: Some(
+                "https://github.com/VictorGC02/Limpia_Windows/releases/download/v9.9.9/LimpiaWindows-v9.9.9-win64.zip"
+                    .to_string(),
+            ),
+            asset_name: Some("LimpiaWindows-v9.9.9-win64.zip".to_string()),
+            asset_size: 800_000,
             notes: "• Línea de prueba de notas de actualización.\n".repeat(25),
             simulated: true,
         });
@@ -20365,8 +20831,9 @@ use crate::core::adaptive::{
     current_epoch_sec, record_health_refresh_snapshot, record_run_completion, AdaptiveLiveContext,
 };
 use crate::core::updater::{
-    check_latest_release, open_release_url_in_browser, should_run_auto_update_check,
-    should_show_update_popup, simulated_update_version, UpdateCheckOutcome, UpdateCheckResult,
+    check_latest_release, download_release_zip_direct, open_release_url_in_browser,
+    reveal_file_in_explorer, should_run_auto_update_check, should_show_update_popup,
+    simulated_update_version, UpdateCheckOutcome, UpdateCheckResult, UpdateDownloadEvent,
 };
 use crate::core::{
     execute_job, requires_risk_confirmation, set_current_process_background_priority, JobConfig,
@@ -20393,7 +20860,7 @@ use crate::ui::renderer::D2DRenderer;
 use crate::ui::state::{
     ActionFlyoutKind, AppState, HitId, HwProbeMode, HwProbeResult, PawnIoModalStatus,
     PendingAction, RunVisualState, ScrollDrag, ScrollKind, UpdateCheckUiStatus,
-    VisualTelemetryDigest,
+    UpdateDownloadStatus, VisualTelemetryDigest,
 };
 use crate::ui::theme::apply_dwm_window_theme;
 use crate::ui::tray::{
@@ -21235,6 +21702,7 @@ impl AppWindow {
                     );
                     self.state.update_check_status =
                         UpdateCheckUiStatus::Available(info.version.clone());
+                    self.state.update_download_status = UpdateDownloadStatus::Idle;
                     self.state.update_available = Some(info);
                     if should_open {
                         self.state.update_badge_pending = true;
@@ -21269,6 +21737,48 @@ impl AppWindow {
                     }
                 }
             }
+        }
+
+        // 0c. Descarga directa del ZIP de actualización (WinHTTP asíncrono sin navegador)
+        let mut dl_events = Vec::new();
+        let mut dl_disconnected = false;
+        if let Some(rx) = &self.state.update_download_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => dl_events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dl_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in dl_events {
+            match ev {
+                UpdateDownloadEvent::Progress { downloaded, total } => {
+                    self.state.update_download_status =
+                        UpdateDownloadStatus::Downloading { downloaded, total };
+                    dirty = true;
+                }
+                UpdateDownloadEvent::Completed(path) => {
+                    self.state.update_download_rx = None;
+                    self.state.update_badge_pending = false;
+                    let _ = reveal_file_in_explorer(&path);
+                    self.state.update_download_status = UpdateDownloadStatus::Completed(path);
+                    self.recompute_layout();
+                    dirty = true;
+                }
+                UpdateDownloadEvent::Failed(err) => {
+                    self.state.update_download_rx = None;
+                    self.state.update_download_status = UpdateDownloadStatus::Failed(err);
+                    self.recompute_layout();
+                    dirty = true;
+                }
+            }
+        }
+        if dl_disconnected {
+            self.state.update_download_rx = None;
         }
 
         // 1. Hardware & SMART probe (manejo explícito de Disconnected para jamás atascar ↻)
@@ -21776,6 +22286,7 @@ impl AppWindow {
                 "ramUsedGb": self.state.telemetry.ram_used_gb,
                 "ramTotalGb": self.state.telemetry.ram_total_gb,
                 "ramTempAvgC": self.state.telemetry.ram_temp_avg_c,
+                "ramTempMaxDimm": self.state.telemetry.ram_temp_max_dimm,
                 "ramDimmsTempC": &self.state.telemetry.ram_dimms_temp_c,
                 "ramTempSource": self.state.telemetry.ram_temp_source,
                 "gpuUsagePct": self.state.telemetry.gpu_usage_pct,
@@ -22291,10 +22802,72 @@ impl AppWindow {
                 self.invalidate();
             }
             HitId::UpdateDownload => {
-                if let Some(rel) = &self.state.update_available {
-                    let _ = open_release_url_in_browser(&rel.html_url);
+                match &self.state.update_download_status {
+                    UpdateDownloadStatus::Downloading { .. } => {}
+                    UpdateDownloadStatus::Completed(path) => {
+                        let _ = reveal_file_in_explorer(path);
+                    }
+                    UpdateDownloadStatus::Idle | UpdateDownloadStatus::Failed(_) => {
+                        if let Some(rel) = self.state.update_available.clone() {
+                            if let (Some(dl_url), Some(asset_name)) =
+                                (rel.download_url.clone(), rel.asset_name.clone())
+                            {
+                                let expected_size = rel.asset_size;
+                                let fallback_dir = self
+                                    .state
+                                    .paths
+                                    .logs_dir
+                                    .parent()
+                                    .map(std::path::Path::to_path_buf)
+                                    .unwrap_or_else(|| self.state.paths.logs_dir.clone());
+                                let (tx, rx) = mpsc::channel();
+                                self.state.update_download_rx = Some(rx);
+                                self.state.update_download_status =
+                                    UpdateDownloadStatus::Downloading {
+                                        downloaded: 0,
+                                        total: expected_size,
+                                    };
+                                let hwnd_raw = self.hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let wake = || unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(hwnd_raw as *mut _),
+                                            WM_APP_WAKE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    };
+                                    let res = download_release_zip_direct(
+                                        &dl_url,
+                                        &asset_name,
+                                        expected_size,
+                                        &fallback_dir,
+                                        |downloaded, total| {
+                                            let _ = tx.send(UpdateDownloadEvent::Progress {
+                                                downloaded,
+                                                total,
+                                            });
+                                            wake();
+                                        },
+                                    );
+                                    match res {
+                                        Ok(path) => {
+                                            let _ = tx.send(UpdateDownloadEvent::Completed(path));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(UpdateDownloadEvent::Failed(e));
+                                        }
+                                    }
+                                    wake();
+                                });
+                            } else {
+                                // Fallback solo si la release no incluye asset .zip
+                                let _ = open_release_url_in_browser(&rel.html_url);
+                                self.state.update_modal_open = false;
+                            }
+                        }
+                    }
                 }
-                self.state.update_modal_open = false;
                 self.recompute_layout();
                 self.invalidate();
             }
@@ -23044,7 +23617,7 @@ use crate::ui::layout::{
 };
 use crate::ui::state::{
     should_show_safe_close_notice, ActionFlyoutKind, AppState, HitId, PawnIoModalStatus,
-    RunVisualState, ScrollKind, UpdateCheckUiStatus,
+    RunVisualState, ScrollKind, UpdateCheckUiStatus, UpdateDownloadStatus,
 };
 use crate::ui::theme::{rgba, Palette};
 use crate::APP_VERSION;
@@ -24296,6 +24869,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             cpu_frac,
             self.metric_color_smooth(cpu_disp, 75.0, 90.0),
+            None,
             &cpu_temp_txt,
             self.state.cpu_temp_norm_01(),
             t.cpu_temp_c.is_some(),
@@ -24311,7 +24885,7 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        // 2. RAM (Uso + Temperatura promedio DIMMs SMBus vía PawnIO)
+        // 2. RAM (Uso + Temperatura máxima entre DIMMs SMBus vía PawnIO con índice base 1: DIMM 1..N)
         let ram_disp = self.state.ram_display_pct();
         let (ram_val, ram_frac) = match t.ram_pct {
             Some(_) => (format!("{:.0}%", ram_disp.round()), ram_disp / 100.0),
@@ -24328,6 +24902,10 @@ impl<'a> DrawCtx<'a> {
             .ram_temp_avg_c
             .map(|c| format!("{c} °C"))
             .unwrap_or_else(|| self.s.nd.to_string());
+        let ram_temp_lbl = t
+            .ram_temp_max_dimm
+            .filter(|_| t.ram_temp_avg_c.is_some())
+            .map(|d| format!("{} · DIMM {d}", self.s.bar_temp_short));
         let ram_alert = self.state.has_ram_temp_alert() && l.ram_warn_btn.w > 0.0;
         self.draw_hw_tile(
             l.hw_tiles[1],
@@ -24338,6 +24916,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             ram_frac,
             self.metric_color_smooth(ram_disp, 80.0, 92.0),
+            ram_temp_lbl.as_deref(),
             &ram_temp_txt,
             self.state.ram_temp_norm_01(),
             t.ram_temp_avg_c.is_some(),
@@ -24385,6 +24964,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             gpu_frac,
             self.metric_color_smooth(gpu_disp, 82.0, 95.0),
+            None,
             &gpu_temp_txt,
             self.state.gpu_temp_norm_01(),
             t.gpu_temp_c.is_some(),
@@ -24421,6 +25001,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_activity,
             disk_frac,
             self.pal.accent,
+            None,
             "",
             0.0,
             false,
@@ -24759,6 +25340,7 @@ impl<'a> DrawCtx<'a> {
         usage_label: &str,
         frac: f32,
         accent: D2D1_COLOR_F,
+        temp_label_override: Option<&str>,
         temp_text: &str,
         temp_norm_01: f32,
         has_temp: bool,
@@ -24834,21 +25416,24 @@ impl<'a> DrawCtx<'a> {
 
         if show_temp_bar {
             // Barra 2: Temperatura enlazada al sensor con degradado suave blanco -> amarillo -> rojo
-            let temp_lbl = if r.w >= 152.0 {
+            let default_lbl = if r.w >= 152.0 {
                 self.s.bar_temp
             } else {
                 self.s.bar_temp_short
             };
+            let temp_lbl = temp_label_override.unwrap_or(default_lbl);
             let lbl2_y = r.y + 85.0;
+            let val_w = 46.0_f32.min(bar_w * 0.44);
+            let lbl_w = (bar_w - val_w - 4.0).max(36.0);
             self.draw_text(
                 temp_lbl,
-                RectF::new(r.x + 12.0, lbl2_y, bar_w * 0.62, 13.0),
+                RectF::new(r.x + 12.0, lbl2_y, lbl_w, 13.0),
                 &self.fmt.micro_left,
                 self.pal.text_sub,
             );
             self.draw_text(
                 temp_text,
-                RectF::new(r.x + 12.0 + bar_w * 0.50, lbl2_y, bar_w * 0.50, 13.0),
+                RectF::new(r.x + 12.0 + bar_w - val_w, lbl2_y, val_w, 13.0),
                 &self.fmt.micro_right,
                 self.temp_text_color(temp_norm_01, has_temp),
             );
@@ -26186,7 +26771,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.3.json` localizado) con Fluent 2 Motion.
+    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.4.json` localizado) con Fluent 2 Motion.
     fn draw_changelog_modal(&self, e: f32) {
         let e = e.clamp(0.0, 1.0);
         let l = self.layout;
@@ -26605,7 +27190,7 @@ impl<'a> DrawCtx<'a> {
             true,
         );
 
-        // Insignia de versión v1.3.3 -> vX.Y.Z + título de la release
+        // Insignia de versión v1.3.4 -> vX.Y.Z + título de la release
         let remote_ver = self
             .state
             .update_available
@@ -26682,7 +27267,66 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        // Botón discreto "Omitir esta versión" (izquierda) + "Más tarde" + "Descargar en GitHub" (derecha)
+        // Estado en vivo de descarga directa del ZIP (sin navegador)
+        let status_y = vp.bottom() + 6.0;
+        match &self.state.update_download_status {
+            UpdateDownloadStatus::Idle => {}
+            UpdateDownloadStatus::Downloading { downloaded, total } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+                let txt = if *total > 0 {
+                    let tot_mb = (*total as f64) / (1024.0 * 1024.0);
+                    format!(
+                        "{} {:.0}% ({dl_mb:.2} / {tot_mb:.2} MB)",
+                        self.s.update_modal_downloading, pct
+                    )
+                } else {
+                    format!("{} ({dl_mb:.2} MB)", self.s.update_modal_downloading)
+                };
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y, mw, 16.0),
+                    &self.fmt.small_bold,
+                    self.pal.accent,
+                );
+                let pb = RectF::new(mx, status_y + 18.0, mw, 5.0);
+                self.fill_rr(pb, 2.5, self.pal.surface_input);
+                if *total > 0 {
+                    let fw = (pb.w * (pct as f32 / 100.0)).clamp(0.0, pb.w);
+                    if fw >= 2.0 {
+                        self.fill_rr(RectF::new(pb.x, pb.y, fw, pb.h), 2.5, self.pal.green);
+                    }
+                }
+            }
+            UpdateDownloadStatus::Completed(path) => {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("LimpiaWindows.zip");
+                let txt = format!("{} {fname}", self.s.update_modal_downloaded_prefix);
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y + 4.0, mw, 18.0),
+                    &self.fmt.small_bold,
+                    self.pal.green_soft,
+                );
+            }
+            UpdateDownloadStatus::Failed(err) => {
+                let txt = format!("{} ({err})", self.s.update_modal_download_failed);
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y + 4.0, mw, 18.0),
+                    &self.fmt.small_bold,
+                    self.pal.amber,
+                );
+            }
+        }
+
+        // Botón discreto "Omitir esta versión" (izquierda) + "Más tarde" + acción principal directa (derecha)
         let skip_ht = self.state.hover_level(HitId::UpdateSkip);
         let skip_bg = lerp_color(rgba(0, 0, 0, 0.0), self.pal.btn_hover, skip_ht);
         let skip_fg = lerp_color(self.pal.text_muted, self.pal.text, skip_ht);
@@ -26707,15 +27351,46 @@ impl<'a> DrawCtx<'a> {
             true,
             false,
         );
+        let (dl_label, dl_enabled, dl_fill, dl_hover) = match &self.state.update_download_status {
+            UpdateDownloadStatus::Idle => (
+                self.s.update_modal_download,
+                true,
+                self.pal.green,
+                self.pal.green_hover,
+            ),
+            UpdateDownloadStatus::Downloading { .. } => (
+                self.s.update_modal_downloading,
+                false,
+                self.pal.btn_fill,
+                self.pal.btn_fill,
+            ),
+            UpdateDownloadStatus::Completed(_) => (
+                self.s.update_modal_open_folder,
+                true,
+                self.pal.accent,
+                lerp_color(self.pal.accent, self.pal.white, 0.14),
+            ),
+            UpdateDownloadStatus::Failed(_) => (
+                self.s.update_modal_retry_download,
+                true,
+                self.pal.green,
+                self.pal.green_hover,
+            ),
+        };
+        let dl_fg = if dl_enabled {
+            self.pal.white
+        } else {
+            self.pal.text_muted
+        };
         self.draw_button(
             HitId::UpdateDownload,
             l.update_btn_download,
-            self.s.update_modal_download,
-            self.pal.green,
-            self.pal.green_hover,
-            self.pal.green,
-            self.pal.white,
-            true,
+            dl_label,
+            dl_fill,
+            dl_hover,
+            dl_fill,
+            dl_fg,
+            dl_enabled,
             true,
         );
 
@@ -26756,7 +27431,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 use crate::changelog::{load_embedded_changelog, ChangelogDoc};
 use crate::core::adaptive::{predict_task_durations_from_disk, AdaptiveLiveContext};
-use crate::core::updater::{UpdateCheckResult, UpdateReleaseInfo};
+use crate::core::updater::{UpdateCheckResult, UpdateDownloadEvent, UpdateReleaseInfo};
 use crate::core::{LogLevel, Profile, WorkerEvent, TASK_KEYS};
 use crate::eta::ChronoFlowEtaEngine;
 use crate::hardware::{
@@ -26974,6 +27649,15 @@ pub enum UpdateCheckUiStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateDownloadStatus {
+    #[default]
+    Idle,
+    Downloading { downloaded: u64, total: u64 },
+    Completed(std::path::PathBuf),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollDrag {
     pub kind: ScrollKind,
@@ -27101,6 +27785,7 @@ pub struct VisualTelemetryDigest {
     pub gpu_pct: i16,
     pub cpu_temp: i16,
     pub ram_temp: i16,
+    pub ram_temp_max_dimm: u8,
     pub ram_dimms_hash: u32,
     pub gpu_temp: i16,
     pub ssd_temp: i16,
@@ -27132,6 +27817,7 @@ impl VisualTelemetryDigest {
             gpu_pct: t.gpu_usage_pct.map(|v| v.round() as i16).unwrap_or(-1),
             cpu_temp: t.cpu_temp_c.map(|v| v as i16).unwrap_or(-1),
             ram_temp: t.ram_temp_avg_c.map(|v| v as i16).unwrap_or(-1),
+            ram_temp_max_dimm: t.ram_temp_max_dimm.unwrap_or(0),
             ram_dimms_hash,
             gpu_temp: t.gpu_temp_c.map(|v| v as i16).unwrap_or(-1),
             ssd_temp: t.ssd_temp_c.map(|v| v as i16).unwrap_or(-1),
@@ -27329,6 +28015,7 @@ pub struct AppState {
     pub update_modal_open: bool,
     pub update_available: Option<UpdateReleaseInfo>,
     pub update_check_status: UpdateCheckUiStatus,
+    pub update_download_status: UpdateDownloadStatus,
     pub update_badge_pending: bool,
     pub pending_update_popup_on_restore: bool,
 
@@ -27455,6 +28142,7 @@ pub struct AppState {
     pub window_minimized: Option<Arc<AtomicBool>>,
     pub pawnio_install_rx: Option<Receiver<PawnIoInstallOutcome>>,
     pub update_rx: Option<Receiver<UpdateCheckResult>>,
+    pub update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
 }
 
 impl AppState {
@@ -27534,6 +28222,7 @@ impl AppState {
             update_modal_open: false,
             update_available: None,
             update_check_status: UpdateCheckUiStatus::Idle,
+            update_download_status: UpdateDownloadStatus::Idle,
             update_badge_pending: false,
             pending_update_popup_on_restore: false,
             specs_tr: FlyoutTransition::default(),
@@ -27641,6 +28330,7 @@ impl AppState {
             window_minimized: None,
             pawnio_install_rx: None,
             update_rx: None,
+            update_download_rx: None,
         }
     }
 
@@ -27756,6 +28446,7 @@ impl AppState {
             cpu_temp_c: self.telemetry.cpu_temp_c,
             cpu_temp_source: self.telemetry.cpu_temp_source.map(str::to_string),
             ram_temp_avg_c: self.telemetry.ram_temp_avg_c,
+            ram_temp_max_dimm: self.telemetry.ram_temp_max_dimm,
             ram_dimms_temp_c: self.telemetry.ram_dimms_temp_c.clone(),
             ram_temp_source: self.telemetry.ram_temp_source.map(str::to_string),
             gpu_temp_c: self.telemetry.gpu_temp_c,
@@ -27817,9 +28508,16 @@ impl AppState {
                         .telemetry
                         .ram_dimms_temp_c
                         .iter()
-                        .map(|d| format!("{d}°C"))
+                        .enumerate()
+                        .map(|(i, d)| format!("D{}:{d}°", i + 1))
                         .collect();
-                    format!("{c} °C ({}) [{src}]", list.join("/"))
+                    if let Some(d_idx) = self.telemetry.ram_temp_max_dimm {
+                        format!("{c} °C (DIMM {d_idx} · {}) [{src}]", list.join(" "))
+                    } else {
+                        format!("{c} °C ({}) [{src}]", list.join(" "))
+                    }
+                } else if let Some(d_idx) = self.telemetry.ram_temp_max_dimm {
+                    format!("{c} °C (DIMM {d_idx}) [{src}]")
                 } else {
                     format!("{c} °C [{src}]")
                 };

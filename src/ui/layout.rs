@@ -874,7 +874,15 @@ impl Layout {
             l.update_close = RectF::new(ux + uw - 44.0, uy + 14.0, 28.0, 28.0);
 
             let vp_y = uy + 110.0;
-            let vp_h = (uh - 182.0).max(96.0);
+            let status_reserve = if matches!(
+                state.update_download_status,
+                crate::ui::state::UpdateDownloadStatus::Idle
+            ) {
+                182.0
+            } else {
+                210.0
+            };
+            let vp_h = (uh - status_reserve).max(96.0);
             l.update_notes_viewport = RectF::new(ux + 22.0, vp_y, uw - 44.0, vp_h);
             l.update_scrollbar_track = RectF::new(
                 l.update_notes_viewport.right() - 10.0,
@@ -1333,6 +1341,12 @@ mod tests {
             tag_name: "v9.9.9".to_string(),
             name: "Limpia Windows v9.9.9".to_string(),
             html_url: "https://github.com/VictorGC02/Limpia_Windows/releases/tag/v9.9.9".to_string(),
+            download_url: Some(
+                "https://github.com/VictorGC02/Limpia_Windows/releases/download/v9.9.9/LimpiaWindows-v9.9.9-win64.zip"
+                    .to_string(),
+            ),
+            asset_name: Some("LimpiaWindows-v9.9.9-win64.zip".to_string()),
+            asset_size: 800_000,
             notes: "• Línea de prueba de notas de actualización.\n".repeat(25),
             simulated: true,
         });

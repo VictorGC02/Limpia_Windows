@@ -111,6 +111,7 @@ pub struct SpecsThermalContext {
     pub cpu_temp_c: Option<i32>,
     pub cpu_temp_source: Option<String>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<String>,
     pub gpu_temp_c: Option<i32>,
@@ -128,6 +129,7 @@ pub struct LiveTelemetry {
     pub ram_total_gb: f64,
     pub ram_pct: Option<f32>,
     pub ram_temp_avg_c: Option<i32>,
+    pub ram_temp_max_dimm: Option<u8>,
     pub ram_dimms_temp_c: Vec<i32>,
     pub ram_temp_source: Option<&'static str>,
     pub disk_active_pct: Option<f32>,
@@ -681,6 +683,7 @@ impl TelemetrySampler {
             ram_total_gb,
             ram_pct,
             ram_temp_avg_c: pawn.ram_temp_avg_c,
+            ram_temp_max_dimm: pawn.ram_temp_max_dimm,
             ram_dimms_temp_c: pawn.ram_dimms_temp_c,
             ram_temp_source: pawn.ram_temp_source,
             disk_active_pct,
@@ -1399,6 +1402,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut cpu_line,
         thermal.cpu_temp_c,
+        None,
         thermal.cpu_temp_source.as_deref(),
         &[],
         s.nd,
@@ -1410,6 +1414,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut gpu_line,
         thermal.gpu_temp_c,
+        None,
         thermal.gpu_temp_source.as_deref(),
         &[],
         s.nd,
@@ -1439,6 +1444,7 @@ pub fn collect_system_specs_localized(
     append_thermal_suffix(
         &mut ram_mobo_line,
         thermal.ram_temp_avg_c,
+        thermal.ram_temp_max_dimm,
         thermal.ram_temp_source.as_deref(),
         &thermal.ram_dimms_temp_c,
         s.nd,
@@ -1528,6 +1534,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.cpu_line,
         thermal.cpu_temp_c,
+        None,
         thermal.cpu_temp_source.as_deref(),
         &[],
         nd,
@@ -1535,6 +1542,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.gpu_line,
         thermal.gpu_temp_c,
+        None,
         thermal.gpu_temp_source.as_deref(),
         &[],
         nd,
@@ -1542,6 +1550,7 @@ pub fn refresh_specs_thermal_lines(
     replace_thermal_suffix(
         &mut specs.ram_mobo_line,
         thermal.ram_temp_avg_c,
+        thermal.ram_temp_max_dimm,
         thermal.ram_temp_source.as_deref(),
         &thermal.ram_dimms_temp_c,
         nd,
@@ -1551,19 +1560,21 @@ pub fn refresh_specs_thermal_lines(
 fn replace_thermal_suffix(
     line: &mut String,
     temp_c: Option<i32>,
+    max_dimm_1based: Option<u8>,
     source: Option<&str>,
     dimms: &[i32],
     nd_label: &str,
 ) {
     if let Some(idx) = line.find(" | Temp:") {
         line.truncate(idx);
-        append_thermal_suffix(line, temp_c, source, dimms, nd_label);
+        append_thermal_suffix(line, temp_c, max_dimm_1based, source, dimms, nd_label);
     }
 }
 
 fn append_thermal_suffix(
     line: &mut String,
     temp_c: Option<i32>,
+    max_dimm_1based: Option<u8>,
     source: Option<&str>,
     dimms: &[i32],
     nd_label: &str,
@@ -1571,17 +1582,34 @@ fn append_thermal_suffix(
     match (temp_c, source) {
         (Some(c), Some(src)) => {
             if dimms.len() > 1 {
-                let list: Vec<String> = dimms.iter().map(|d| format!("{d}°C")).collect();
-                line.push_str(&format!(
-                    " | Temp: {c} °C ({}) [{src}]",
-                    list.join("/")
-                ));
+                let list: Vec<String> = dimms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| format!("D{}:{d}°", i + 1))
+                    .collect();
+                if let Some(d_idx) = max_dimm_1based {
+                    line.push_str(&format!(
+                        " | Temp: {c} °C (DIMM {d_idx} · {}) [{src}]",
+                        list.join(" ")
+                    ));
+                } else {
+                    line.push_str(&format!(
+                        " | Temp: {c} °C ({}) [{src}]",
+                        list.join(" ")
+                    ));
+                }
+            } else if let Some(d_idx) = max_dimm_1based {
+                line.push_str(&format!(" | Temp: {c} °C (DIMM {d_idx}) [{src}]"));
             } else {
                 line.push_str(&format!(" | Temp: {c} °C [{src}]"));
             }
         }
         (Some(c), None) => {
-            line.push_str(&format!(" | Temp: {c} °C"));
+            if let Some(d_idx) = max_dimm_1based {
+                line.push_str(&format!(" | Temp: {c} °C (DIMM {d_idx})"));
+            } else {
+                line.push_str(&format!(" | Temp: {c} °C"));
+            }
         }
         (None, _) => {
             line.push_str(&format!(" | Temp: {nd_label}"));

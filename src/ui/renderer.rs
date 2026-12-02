@@ -47,7 +47,7 @@ use crate::ui::layout::{
 };
 use crate::ui::state::{
     should_show_safe_close_notice, ActionFlyoutKind, AppState, HitId, PawnIoModalStatus,
-    RunVisualState, ScrollKind, UpdateCheckUiStatus,
+    RunVisualState, ScrollKind, UpdateCheckUiStatus, UpdateDownloadStatus,
 };
 use crate::ui::theme::{rgba, Palette};
 use crate::APP_VERSION;
@@ -1299,6 +1299,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             cpu_frac,
             self.metric_color_smooth(cpu_disp, 75.0, 90.0),
+            None,
             &cpu_temp_txt,
             self.state.cpu_temp_norm_01(),
             t.cpu_temp_c.is_some(),
@@ -1314,7 +1315,7 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        // 2. RAM (Uso + Temperatura promedio DIMMs SMBus vía PawnIO)
+        // 2. RAM (Uso + Temperatura máxima entre DIMMs SMBus vía PawnIO con índice base 1: DIMM 1..N)
         let ram_disp = self.state.ram_display_pct();
         let (ram_val, ram_frac) = match t.ram_pct {
             Some(_) => (format!("{:.0}%", ram_disp.round()), ram_disp / 100.0),
@@ -1331,6 +1332,10 @@ impl<'a> DrawCtx<'a> {
             .ram_temp_avg_c
             .map(|c| format!("{c} °C"))
             .unwrap_or_else(|| self.s.nd.to_string());
+        let ram_temp_lbl = t
+            .ram_temp_max_dimm
+            .filter(|_| t.ram_temp_avg_c.is_some())
+            .map(|d| format!("{} · DIMM {d}", self.s.bar_temp_short));
         let ram_alert = self.state.has_ram_temp_alert() && l.ram_warn_btn.w > 0.0;
         self.draw_hw_tile(
             l.hw_tiles[1],
@@ -1341,6 +1346,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             ram_frac,
             self.metric_color_smooth(ram_disp, 80.0, 92.0),
+            ram_temp_lbl.as_deref(),
             &ram_temp_txt,
             self.state.ram_temp_norm_01(),
             t.ram_temp_avg_c.is_some(),
@@ -1388,6 +1394,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_usage,
             gpu_frac,
             self.metric_color_smooth(gpu_disp, 82.0, 95.0),
+            None,
             &gpu_temp_txt,
             self.state.gpu_temp_norm_01(),
             t.gpu_temp_c.is_some(),
@@ -1424,6 +1431,7 @@ impl<'a> DrawCtx<'a> {
             self.s.bar_activity,
             disk_frac,
             self.pal.accent,
+            None,
             "",
             0.0,
             false,
@@ -1762,6 +1770,7 @@ impl<'a> DrawCtx<'a> {
         usage_label: &str,
         frac: f32,
         accent: D2D1_COLOR_F,
+        temp_label_override: Option<&str>,
         temp_text: &str,
         temp_norm_01: f32,
         has_temp: bool,
@@ -1837,21 +1846,24 @@ impl<'a> DrawCtx<'a> {
 
         if show_temp_bar {
             // Barra 2: Temperatura enlazada al sensor con degradado suave blanco -> amarillo -> rojo
-            let temp_lbl = if r.w >= 152.0 {
+            let default_lbl = if r.w >= 152.0 {
                 self.s.bar_temp
             } else {
                 self.s.bar_temp_short
             };
+            let temp_lbl = temp_label_override.unwrap_or(default_lbl);
             let lbl2_y = r.y + 85.0;
+            let val_w = 46.0_f32.min(bar_w * 0.44);
+            let lbl_w = (bar_w - val_w - 4.0).max(36.0);
             self.draw_text(
                 temp_lbl,
-                RectF::new(r.x + 12.0, lbl2_y, bar_w * 0.62, 13.0),
+                RectF::new(r.x + 12.0, lbl2_y, lbl_w, 13.0),
                 &self.fmt.micro_left,
                 self.pal.text_sub,
             );
             self.draw_text(
                 temp_text,
-                RectF::new(r.x + 12.0 + bar_w * 0.50, lbl2_y, bar_w * 0.50, 13.0),
+                RectF::new(r.x + 12.0 + bar_w - val_w, lbl2_y, val_w, 13.0),
                 &self.fmt.micro_right,
                 self.temp_text_color(temp_norm_01, has_temp),
             );
@@ -3189,7 +3201,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
-    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.3.json` localizado) con Fluent 2 Motion.
+    /// Modal 100 % opaco del visor de novedades embebido (`Changelog-1.3.4.json` localizado) con Fluent 2 Motion.
     fn draw_changelog_modal(&self, e: f32) {
         let e = e.clamp(0.0, 1.0);
         let l = self.layout;
@@ -3608,7 +3620,7 @@ impl<'a> DrawCtx<'a> {
             true,
         );
 
-        // Insignia de versión v1.3.3 -> vX.Y.Z + título de la release
+        // Insignia de versión v1.3.4 -> vX.Y.Z + título de la release
         let remote_ver = self
             .state
             .update_available
@@ -3685,7 +3697,66 @@ impl<'a> DrawCtx<'a> {
             );
         }
 
-        // Botón discreto "Omitir esta versión" (izquierda) + "Más tarde" + "Descargar en GitHub" (derecha)
+        // Estado en vivo de descarga directa del ZIP (sin navegador)
+        let status_y = vp.bottom() + 6.0;
+        match &self.state.update_download_status {
+            UpdateDownloadStatus::Idle => {}
+            UpdateDownloadStatus::Downloading { downloaded, total } => {
+                let pct = if *total > 0 {
+                    ((*downloaded as f64 / *total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+                let txt = if *total > 0 {
+                    let tot_mb = (*total as f64) / (1024.0 * 1024.0);
+                    format!(
+                        "{} {:.0}% ({dl_mb:.2} / {tot_mb:.2} MB)",
+                        self.s.update_modal_downloading, pct
+                    )
+                } else {
+                    format!("{} ({dl_mb:.2} MB)", self.s.update_modal_downloading)
+                };
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y, mw, 16.0),
+                    &self.fmt.small_bold,
+                    self.pal.accent,
+                );
+                let pb = RectF::new(mx, status_y + 18.0, mw, 5.0);
+                self.fill_rr(pb, 2.5, self.pal.surface_input);
+                if *total > 0 {
+                    let fw = (pb.w * (pct as f32 / 100.0)).clamp(0.0, pb.w);
+                    if fw >= 2.0 {
+                        self.fill_rr(RectF::new(pb.x, pb.y, fw, pb.h), 2.5, self.pal.green);
+                    }
+                }
+            }
+            UpdateDownloadStatus::Completed(path) => {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("LimpiaWindows.zip");
+                let txt = format!("{} {fname}", self.s.update_modal_downloaded_prefix);
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y + 4.0, mw, 18.0),
+                    &self.fmt.small_bold,
+                    self.pal.green_soft,
+                );
+            }
+            UpdateDownloadStatus::Failed(err) => {
+                let txt = format!("{} ({err})", self.s.update_modal_download_failed);
+                self.draw_text(
+                    &txt,
+                    RectF::new(mx, status_y + 4.0, mw, 18.0),
+                    &self.fmt.small_bold,
+                    self.pal.amber,
+                );
+            }
+        }
+
+        // Botón discreto "Omitir esta versión" (izquierda) + "Más tarde" + acción principal directa (derecha)
         let skip_ht = self.state.hover_level(HitId::UpdateSkip);
         let skip_bg = lerp_color(rgba(0, 0, 0, 0.0), self.pal.btn_hover, skip_ht);
         let skip_fg = lerp_color(self.pal.text_muted, self.pal.text, skip_ht);
@@ -3710,15 +3781,46 @@ impl<'a> DrawCtx<'a> {
             true,
             false,
         );
+        let (dl_label, dl_enabled, dl_fill, dl_hover) = match &self.state.update_download_status {
+            UpdateDownloadStatus::Idle => (
+                self.s.update_modal_download,
+                true,
+                self.pal.green,
+                self.pal.green_hover,
+            ),
+            UpdateDownloadStatus::Downloading { .. } => (
+                self.s.update_modal_downloading,
+                false,
+                self.pal.btn_fill,
+                self.pal.btn_fill,
+            ),
+            UpdateDownloadStatus::Completed(_) => (
+                self.s.update_modal_open_folder,
+                true,
+                self.pal.accent,
+                lerp_color(self.pal.accent, self.pal.white, 0.14),
+            ),
+            UpdateDownloadStatus::Failed(_) => (
+                self.s.update_modal_retry_download,
+                true,
+                self.pal.green,
+                self.pal.green_hover,
+            ),
+        };
+        let dl_fg = if dl_enabled {
+            self.pal.white
+        } else {
+            self.pal.text_muted
+        };
         self.draw_button(
             HitId::UpdateDownload,
             l.update_btn_download,
-            self.s.update_modal_download,
-            self.pal.green,
-            self.pal.green_hover,
-            self.pal.green,
-            self.pal.white,
-            true,
+            dl_label,
+            dl_fill,
+            dl_hover,
+            dl_fill,
+            dl_fg,
+            dl_enabled,
             true,
         );
 
